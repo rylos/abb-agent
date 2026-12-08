@@ -642,6 +642,7 @@ fn daemon() {
                 }
             }
             run_pending(&s);
+            give_back_memory();
             control::set_busy(false);
         }
     });
@@ -746,6 +747,17 @@ fn daemon() {
                 let _ = tx.send(None);
             }
         }
+    }
+}
+
+/// Gives the memory freed by a backup back to the system. The captured metadata alone can take
+/// more than 1 GiB in small blocks, which glibc keeps for itself once freed: the service would
+/// hold them until the next backup.
+fn give_back_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: no arguments to get wrong; glibc locks its arenas while it works
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
