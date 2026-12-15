@@ -210,7 +210,9 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
    ```
 
    The password is asked interactively, or read from `ABB_PASSWORD`. The server
-   certificate is pinned on first contact.
+   certificate and its public key are pinned on first contact. A renewed certificate with the
+   same key, as DSM does when it renews a Let's Encrypt certificate, is accepted and pinned in
+   place of the old one.
 
 2. Edit `/etc/abb-agent.toml`. As installed every setting is a comment, so each has its
    default (all internal disks, a backup after every boot): uncomment what you want, at least the
@@ -232,6 +234,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
 | `permission denied: run it with sudo` | the agent's state is readable by root only |
 | `the NAS refuses this agent as too old` (status: *Refused*) | an Active Backup update raised the minimum agent build: update abb-agent; until a release is out, set `announce_build` in `[agent]` of `/etc/abb-agent.toml` to the build of the official agent the NAS offers (shown by `abb-agent status`) and restart the service. Once abb-agent announces a newer build itself, the setting is ignored (with a warning in the journal): remove it |
 | `the abb-agent service is running: stop it first` | `abb-agent connect` writes the agent state the service uses: `sudo systemctl stop abb-agent`, pair, then start it again |
+| `server certificate changed: <new> instead of <old>` | the NAS presents a certificate with another key (a new certificate, or another machine answering at that address). Check the new fingerprint on the NAS (`abb-agent probe <server>` shows what the agent sees; on DSM, `openssl x509 -noout -fingerprint -sha256 -in /usr/local/etc/certificate/ActiveBackup/ActiveBackup/cert.pem`), then `sudo systemctl stop abb-agent`, `sudo abb-agent trust <new>` and start it again |
 | `the NAS no longer knows this device` | the device was removed in the ABB console: pair again with `abb-agent connect` |
 | backup ends with `partial` | a volume could not be backed up (unsupported filesystem…): see `journalctl -u abb-agent` |
 
@@ -245,7 +248,8 @@ Other commands:
 | `abb-agent cleanup` | delete the snapshots left by an interrupted backup (the service does it when it starts) |
 | `abb-agent disks [disk]` | disks, partitions and filesystems as the agent sees them |
 | `abb-agent bench [disk] [--limit GiB]` | everything a full backup does except sending, to measure speed |
-| `abb-agent probe <server>` | the NAS's certificate and Active Backup version, without pairing |
+| `abb-agent probe <server>` | the NAS's certificate, its key and Active Backup version, without pairing |
+| `abb-agent trust <fingerprint>` | pin the NAS's new certificate, if it is the one presented (service stopped) |
 | `abb-agent version` | the agent's version |
 
 An option a command does not take is refused (exit status 2), so that a typo cannot start a

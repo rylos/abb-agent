@@ -157,9 +157,12 @@ static OFFLINE: AtomicBool = AtomicBool::new(false);
 /// A request to the NAS failed. Network errors are logged once until the NAS answers again: a
 /// laptop away from home would otherwise fill the journal.
 pub fn net_error(what: &str, e: &abb_proto::transport::Error) {
-    if matches!(e, abb_proto::transport::Error::Io(_)) {
+    use abb_proto::transport::Error;
+    // A certificate that changed stays changed until someone pins it: logged once too.
+    if matches!(e, Error::Io(_) | Error::CertificateChanged { .. }) {
         if !OFFLINE.swap(true, Ordering::SeqCst) {
-            eprintln!("{what}: {e}: the NAS cannot be reached, retrying quietly");
+            let why = if matches!(e, Error::Io(_)) { "the NAS cannot be reached, " } else { "" };
+            eprintln!("{what}: {e}: {why}retrying quietly");
         }
     } else {
         eprintln!("{what}: {e}");

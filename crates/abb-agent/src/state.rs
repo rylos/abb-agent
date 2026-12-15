@@ -1,6 +1,7 @@
 //! Persistent agent state: server, certificate fingerprint, device token.
 //! Stored in `/var/lib/abb-agent/state.json`, readable only by root (it holds the token).
 
+use abb_proto::transport::fingerprint_hex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -38,6 +39,11 @@ pub struct State {
     pub port: u16,
     /// SHA-256 fingerprint of the server certificate, in hex.
     pub fingerprint: String,
+    /// SHA-256 fingerprint of its public key, in hex: a renewed certificate with the same key is
+    /// accepted and pinned in place of the old one. Empty until a connection sees it (state
+    /// saved before 0.2.23).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_fingerprint: String,
     pub ds_id: String,
     pub token: String,
     pub username: String,
@@ -182,19 +188,47 @@ impl State {
         write_atomic(&path(), serde_json::to_string_pretty(self).map_err(std::io::Error::other)?.as_bytes(), 0o600)
     }
 
-    pub fn pin(&self) -> Option<abb_proto::Fingerprint> {
-        let bytes: Vec<u8> = self
-            .fingerprint
-            .split(':')
-            .filter_map(|h| u8::from_str_radix(h, 16).ok())
-            .collect();
-        bytes.try_into().ok()
+    pub fn pin(&self) -> Option<abb_proto::Pin> {
+        Some(abb_proto::Pin { cert: parse_fingerprint(&self.fingerprint)?, key: parse_fingerprint(&self.key_fingerprint) })
     }
+
+    pub fn set_pin(&mut self, pin: abb_proto::Pin) {
+        self.fingerprint = fingerprint_hex(&pin.cert);
+        self.key_fingerprint = pin.key.as_ref().map(fingerprint_hex).unwrap_or_default();
+    }
+}
+
+/// A fingerprint written in hex, with or without colons, in either case.
+pub fn parse_fingerprint(hex: &str) -> Option<abb_proto::Fingerprint> {
+    let hex: String = hex.chars().filter(|&c| c != ':').collect();
+    if hex.len() != 64 {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..64).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
+    bytes?.try_into().ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pins_from_old_and_new_states() {
+        let cert = "2e:67:29:fe:24:e9:a0:37:a6:40:fb:db:10:d1:72:c7:a3:25:8c:fd:9a:03:96:f4:b9:2a:dd:ad:a7:e6:65:8d";
+        let old = r#"{"server":"nas","port":5510,"fingerprint":"CERT","ds_id":"d","token":"t","username":"u","device_uuid":"x"}"#;
+        let mut st: State = serde_json::from_str(&old.replace("CERT", cert)).unwrap();
+        let pin = st.pin().unwrap();
+        assert_eq!((fingerprint_hex(&pin.cert).as_str(), pin.key), (cert, None));
+
+        st.set_pin(abb_proto::Pin { cert: pin.cert, key: Some([0xab; 32]) });
+        let again: State = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(again.pin(), Some(abb_proto::Pin { cert: pin.cert, key: Some([0xab; 32]) }));
+
+        assert_eq!(parse_fingerprint(&cert.replace(':', "").to_uppercase()), Some(pin.cert));
+        for bad in ["", "2e:67", &format!("{cert}:00"), &cert.replace("2e", "zz")] {
+            assert_eq!(parse_fingerprint(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn concurrent_atomic_writes_never_mix() {

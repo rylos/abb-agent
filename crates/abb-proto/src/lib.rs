@@ -4,4 +4,4 @@ pub mod pobject;
 pub mod transport;
 
 pub use pobject::{DecodeError, Value};
-pub use transport::{Connection, Error, Fingerprint, request};
+pub use transport::{Connection, Error, Fingerprint, Pin, request};

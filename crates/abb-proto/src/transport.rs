@@ -26,6 +26,16 @@ pub const AGENT_BUILD: &str = "5557";
 /// SHA-256 fingerprint of the server certificate (DER).
 pub type Fingerprint = [u8; 32];
 
+/// The pinned server: the certificate seen at pairing and, once known, its public key. A
+/// certificate with the same key is accepted too: DSM keeps the key when it renews a Let's
+/// Encrypt certificate, which would otherwise cut every agent off at each renewal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub cert: Fingerprint,
+    /// SHA-256 of the certificate's SubjectPublicKeyInfo.
+    pub key: Option<Fingerprint>,
+}
+
 pub fn fingerprint_hex(f: &Fingerprint) -> String {
     f.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
@@ -37,6 +47,9 @@ pub enum Error {
     /// The server replied with `error:{code, reason}`.
     Server { code: u64, reason: String },
     Protocol(String),
+    /// The server presented another certificate, with another key (or the key of the pinned
+    /// one is not known).
+    CertificateChanged { seen: Fingerprint, pinned: Fingerprint },
 }
 
 impl fmt::Display for Error {
@@ -46,6 +59,13 @@ impl fmt::Display for Error {
             Error::Tls(e) => write!(f, "TLS: {e}"),
             Error::Server { code, reason } => write!(f, "server error 0x{code:x}: {reason}"),
             Error::Protocol(s) => write!(f, "protocol: {s}"),
+            Error::CertificateChanged { seen, pinned } => write!(
+                f,
+                "server certificate changed: {} instead of {}. If the NAS really has a new certificate, check \
+                 that fingerprint on it and pin it with `abb-agent trust <fingerprint>`",
+                fingerprint_hex(seen),
+                fingerprint_hex(pinned)
+            ),
         }
     }
 }
@@ -102,11 +122,12 @@ pub fn request(action: &str, mut fields: Vec<(&str, Value)>) -> Value {
 }
 
 /// Certificate check like the official agent: no CA chain, only the fingerprint pinned
-/// on first contact. Handshake signatures are still verified.
+/// on first contact (or the key, see [`Pin`]). Handshake signatures are still verified.
 #[derive(Debug)]
 struct PinVerifier {
-    pin: Option<Fingerprint>,
-    seen: Mutex<Option<Fingerprint>>,
+    pin: Option<Pin>,
+    /// Fingerprints of the certificate and of its key, once presented.
+    seen: Mutex<Option<(Fingerprint, Option<Fingerprint>)>>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -120,13 +141,12 @@ impl ServerCertVerifier for PinVerifier {
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         let fp: Fingerprint = Sha256::digest(end_entity.as_ref()).into();
-        *self.seen.lock().unwrap() = Some(fp);
+        let key: Option<Fingerprint> = public_key(end_entity.as_ref()).map(|k| Sha256::digest(k).into());
+        *self.seen.lock().unwrap() = Some((fp, key));
         match self.pin {
-            Some(pin) if pin != fp => Err(rustls::Error::General(format!(
-                "server certificate changed: {} instead of {}",
-                fingerprint_hex(&fp),
-                fingerprint_hex(&pin)
-            ))),
+            Some(pin) if pin.cert != fp && (pin.key.is_none() || pin.key != key) => {
+                Err(rustls::Error::General("server certificate changed".into()))
+            }
             _ => Ok(ServerCertVerified::assertion()),
         }
     }
@@ -195,6 +215,16 @@ fn der_element(der: &[u8]) -> Option<DerElement<'_>> {
 /// The SubjectPublicKeyInfo of an X.509 v1 certificate, with its header. `None` for any other
 /// version and for malformed input, which are left to webpki.
 fn v1_public_key(cert: &[u8]) -> Option<&[u8]> {
+    subject_public_key_info(cert, false)
+}
+
+/// The SubjectPublicKeyInfo of a certificate of any version (v1 to v3), with its header.
+/// `None` for malformed input.
+fn public_key(cert: &[u8]) -> Option<&[u8]> {
+    subject_public_key_info(cert, true)
+}
+
+fn subject_public_key_info(cert: &[u8], any_version: bool) -> Option<&[u8]> {
     const INTEGER: u8 = 0x02;
     const SEQUENCE: u8 = 0x30;
     const VERSION: u8 = 0xa0;
@@ -205,7 +235,9 @@ fn v1_public_key(cert: &[u8]) -> Option<&[u8]> {
     let mut field = der_element(tbs.content)?;
     if field.tag == VERSION {
         // A v1 certificate has no version field, but some encoders write the default anyway.
-        if field.content != [INTEGER, 1, 0] {
+        // Up to the key, v2 and v3 have the same fields.
+        let v1 = field.content == [INTEGER, 1, 0];
+        if !(v1 || any_version && matches!(field.content, [INTEGER, 1, 1 | 2])) {
             return None;
         }
         field = der_element(field.rest)?;
@@ -270,6 +302,8 @@ pub struct Connection {
     stream: Stream,
     /// Fingerprint of the certificate the server presented on this connection.
     pub fingerprint: Fingerprint,
+    /// Fingerprint of its public key (`None` if the certificate could not be parsed).
+    pub key: Option<Fingerprint>,
     /// Plaintext reply to `encrypt_channel` (contains the server versions).
     pub hello: Value,
 }
@@ -278,6 +312,16 @@ impl Connection {
     /// Opens an encrypted connection. With `pin = None` it accepts any certificate and
     /// returns its fingerprint in `fingerprint` (first contact).
     pub fn open(host: &str, port: u16, pin: Option<Fingerprint>) -> Result<Connection> {
+        Self::open_with(host, port, pin.map(|cert| Pin { cert, key: None }))
+    }
+
+    /// Opens an encrypted connection to a pinned server: its certificate, or another one with
+    /// the same key.
+    pub fn open_pinned(host: &str, port: u16, pin: Pin) -> Result<Connection> {
+        Self::open_with(host, port, Some(pin))
+    }
+
+    fn open_with(host: &str, port: u16, pin: Option<Pin>) -> Result<Connection> {
         let (mut tcp, addr) = tcp_connect(host, port)?;
 
         // Plaintext phase.
@@ -298,22 +342,27 @@ impl Connection {
         let name = ServerName::try_from(addr.ip().to_string())
             .map_err(|e| Error::Protocol(format!("server name: {e}")))?;
         let mut conn = ClientConnection::new(Arc::new(config), name)?;
+        let seen = || *verifier.seen.lock().unwrap();
         while conn.is_handshaking() {
-            conn.complete_io(&mut tcp)?;
+            if let Err(e) = conn.complete_io(&mut tcp) {
+                return Err(match (seen(), pin) {
+                    (Some((fp, key)), Some(p)) if p.cert != fp && (p.key.is_none() || p.key != key) => {
+                        Error::CertificateChanged { seen: fp, pinned: p.cert }
+                    }
+                    _ => e.into(),
+                });
+            }
         }
-        let fingerprint = verifier
-            .seen
-            .lock()
-            .unwrap()
-            .ok_or_else(|| Error::Protocol("the server did not present a certificate".into()))?;
-        Ok(Connection { stream: Stream::Tls(Box::new(StreamOwned::new(conn, tcp))), fingerprint, hello })
+        let (fingerprint, key) =
+            seen().ok_or_else(|| Error::Protocol("the server did not present a certificate".into()))?;
+        Ok(Connection { stream: Stream::Tls(Box::new(StreamOwned::new(conn, tcp))), fingerprint, key, hello })
     }
 
     /// Opens a plaintext connection (no `encrypt_channel`, no TLS), as the official agent does
     /// for the data of a task with `enable_encrypt_transfer=0`.
     pub fn open_plain(host: &str, port: u16) -> Result<Connection> {
         let (tcp, _) = tcp_connect(host, port)?;
-        Ok(Connection { stream: Stream::Plain(tcp), fingerprint: [0; 32], hello: Value::Null })
+        Ok(Connection { stream: Stream::Plain(tcp), fingerprint: [0; 32], key: None, hello: Value::Null })
     }
 
     pub fn send(&mut self, msg: &Value) -> Result<()> {
@@ -448,6 +497,15 @@ mod tests {
 
     /// One `Connection::open` against a local server that presents `cert` and signs with `key`.
     fn handshake(cert: &'static [u8], key: &'static [u8], versions: &'static [&'static rustls::SupportedProtocolVersion]) -> Result<Connection> {
+        handshake_pinned(cert, key, versions, None)
+    }
+
+    fn handshake_pinned(
+        cert: &'static [u8],
+        key: &'static [u8],
+        versions: &'static [&'static rustls::SupportedProtocolVersion],
+        pin: Option<Pin>,
+    ) -> Result<Connection> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let signing_key = provider.key_provider.load_private_key(PrivateKeyDer::try_from(key).unwrap()).unwrap();
         let certified = Arc::new(CertifiedKey::new(vec![CertificateDer::from(cert)], signing_key));
@@ -466,11 +524,37 @@ mod tests {
             let mut conn = ServerConnection::new(Arc::new(config)).unwrap();
             while conn.is_handshaking() && conn.complete_io(&mut tcp).is_ok() {}
         });
-        Connection::open("127.0.0.1", port, None)
+        Connection::open_with("127.0.0.1", port, pin)
     }
 
     const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
     const TLS12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+    #[test]
+    fn finds_the_key_of_any_certificate() {
+        assert_eq!(public_key(V1), v1_public_key(V1));
+        assert!(public_key(V3).is_some());
+        assert_ne!(public_key(V1), public_key(V3));
+    }
+
+    #[test]
+    fn a_certificate_with_the_pinned_key_is_accepted() {
+        let key = |cert| Some(<Fingerprint>::from(Sha256::digest(public_key(cert).unwrap())));
+        let renewed = Pin { cert: [1; 32], key: key(V3) };
+        let c = handshake_pinned(V3, V3_KEY, TLS13, Some(renewed)).unwrap();
+        assert_eq!(c.fingerprint, <Fingerprint>::from(Sha256::digest(V3)));
+        assert_eq!(c.key, key(V3));
+
+        for pin in [Pin { cert: [1; 32], key: key(V1) }, Pin { cert: [1; 32], key: None }] {
+            match handshake_pinned(V3, V3_KEY, TLS13, Some(pin)) {
+                Err(Error::CertificateChanged { seen, pinned }) => {
+                    assert_eq!(seen, <Fingerprint>::from(Sha256::digest(V3)));
+                    assert_eq!(pinned, [1; 32]);
+                }
+                r => panic!("{pin:?}: {:?}", r.map(|c| c.fingerprint)),
+            }
+        }
+    }
 
     #[test]
     fn tls13_accepts_a_v1_certificate() {

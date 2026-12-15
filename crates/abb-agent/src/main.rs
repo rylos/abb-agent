@@ -44,6 +44,8 @@ const USAGE: &str = "usage:
                                                          offline test: snapshot, read,
                                                          verify and compress the whole disk
   abb-agent probe <server>                               server version, without pairing
+  abb-agent trust <fingerprint>                          pin the server's new certificate, after
+                                                         checking its fingerprint on the NAS
   abb-agent version                                      agent version";
 
 fn main() {
@@ -54,7 +56,7 @@ fn main() {
         "connect" => (&[], &["-a", "-u", "-p", "--otp"], 0),
         "status" => (&["-w", "--watch"], &[], 0),
         "backup" => (&["-v", "--verbose"], &[], 0),
-        "disks" | "probe" => (&[], &[], 1),
+        "disks" | "probe" | "trust" => (&[], &[], 1),
         "bench" => (&[], &["--limit", "--image"], usize::MAX),
         "config" | "restore-fixup" | "version" | "--version" | "-V" | "daemon" | "cleanup" => (&[], &[], 0),
         _ => usage(),
@@ -104,6 +106,25 @@ fn main() {
             state.save().unwrap_or_else(|e| die(e));
             println!("paired with {server} as {user}: the device and its task are in the ABB console");
         }
+        "trust" => {
+            let want = args.words.first().and_then(|f| state::parse_fingerprint(f)).unwrap_or_else(|| usage());
+            let _instance = instance_lock(
+                "the abb-agent service is running: stop it first (sudo systemctl stop abb-agent), trust the certificate, then start it again",
+            );
+            let mut sess = load();
+            let c = Connection::open(&sess.state.server, sess.state.port, None).unwrap_or_else(|e| die(e));
+            if c.fingerprint != want {
+                die(format!(
+                    "{} presents the certificate {}, not {}: nothing changed",
+                    sess.state.server,
+                    fingerprint_hex(&c.fingerprint),
+                    fingerprint_hex(&want)
+                ));
+            }
+            sess.state.set_pin(abb_proto::Pin { cert: c.fingerprint, key: c.key });
+            sess.state.save().unwrap_or_else(|e| die(e));
+            println!("pinned the certificate {} of {}", fingerprint_hex(&c.fingerprint), sess.state.server);
+        }
         "status" => status(args.flag("-w") || args.flag("--watch")),
         "cleanup" => backup::startup_cleanup(),
         "backup" => {
@@ -150,6 +171,9 @@ fn main() {
             let host = args.words.first().cloned().unwrap_or_else(|| usage());
             let mut c = Connection::open(&host, DEFAULT_PORT, None).unwrap_or_else(|e| die(e));
             println!("certificate: {}", fingerprint_hex(&c.fingerprint));
+            if let Some(key) = &c.key {
+                println!("key:         {}", fingerprint_hex(key));
+            }
             let r = c.call(&request("query_server_info", vec![])).unwrap_or_else(|e| die(e));
             println!("{r:#?}");
         }
@@ -738,7 +762,7 @@ fn daemon() {
             }
             sess.state.last_event_id = sess.state.last_event_id.max(ev.id);
         }
-        sess.state.token = session::token(&sess.state);
+        session::apply_renewed(&mut sess.state);
         let _ = sess.state.save();
         if check_tasks {
             if control::busy() {

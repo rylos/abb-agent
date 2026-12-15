@@ -3,7 +3,7 @@
 use crate::host::Host;
 use crate::state::State;
 use abb_proto::transport::{Error, Result, fingerprint_hex};
-use abb_proto::{Connection, Value, request};
+use abb_proto::{Connection, Pin, Value, request};
 use std::sync::Mutex;
 
 pub struct Session {
@@ -15,6 +15,42 @@ pub struct Session {
 /// SMBIOS UUID) it marks the device token dirty and hands out a new one at the next `auth`.
 /// Shared by every `Session` of the process, each of which holds its own copy of the state.
 static RENEWED_TOKEN: Mutex<String> = Mutex::new(String::new());
+
+/// Pin learned after the state was loaded: a certificate renewed with the same key, or the key
+/// of a state saved before 0.2.23. Shared like [`RENEWED_TOKEN`].
+static RENEWED_PIN: Mutex<Option<Pin>> = Mutex::new(None);
+
+/// The pin in use.
+pub fn pin(state: &State) -> Option<Pin> {
+    RENEWED_PIN.lock().unwrap().or_else(|| state.pin())
+}
+
+/// Brings `state` up to date with what the server changed since it was loaded (token, pin),
+/// before it is saved.
+pub fn apply_renewed(state: &mut State) {
+    state.token = token(state);
+    if let Some(p) = *RENEWED_PIN.lock().unwrap() {
+        state.set_pin(p);
+    }
+}
+
+/// Saves a pin that changed and logs it.
+fn remember_pin(old: Pin, new: Pin) {
+    *RENEWED_PIN.lock().unwrap() = Some(new);
+    let what = if new.cert != old.cert {
+        format!("the NAS renewed its certificate with the same key: pinned the new one, {}", fingerprint_hex(&new.cert))
+    } else {
+        "pinned the key of the server certificate too".to_string()
+    };
+    let saved = State::load().and_then(|mut s| {
+        s.set_pin(new);
+        s.save()
+    });
+    match saved {
+        Ok(()) => eprintln!("{what}"),
+        Err(e) => eprintln!("{what}, but saving it failed: {e}"),
+    }
+}
 
 /// The device token in use.
 pub fn token(state: &State) -> String {
@@ -44,7 +80,7 @@ fn string(v: &Value, k: &str) -> Result<String> {
 /// the device and the task (from the default template) on the server.
 pub fn pair(server: &str, port: u16, username: &str, password: &str, otp: Option<&str>) -> Result<State> {
     let mut c = Connection::open(server, port, None)?;
-    let fingerprint = c.fingerprint;
+    let (fingerprint, key) = (c.fingerprint, c.key);
     let info = c.call(&request("query_server_info", vec![]))?;
     drop(c);
     let host = Host::detect(None);
@@ -72,6 +108,7 @@ pub fn pair(server: &str, port: u16, username: &str, password: &str, otp: Option
         server: server.to_string(),
         port,
         fingerprint: fingerprint_hex(&fingerprint),
+        key_fingerprint: key.as_ref().map(fingerprint_hex).unwrap_or_default(),
         ds_id: string(&resp, "ds_id")?,
         token: string(&resp, "token")?,
         username: username.to_string(),
@@ -111,7 +148,15 @@ impl Session {
     }
 
     pub fn connect(&self) -> Result<Connection> {
-        Connection::open(&self.state.server, self.state.port, self.state.pin())
+        let Some(pin) = pin(&self.state) else {
+            return Connection::open(&self.state.server, self.state.port, None);
+        };
+        let c = Connection::open_pinned(&self.state.server, self.state.port, pin)?;
+        let seen = Pin { cert: c.fingerprint, key: c.key.or(pin.key) };
+        if seen != pin {
+            remember_pin(pin, seen);
+        }
+        Ok(c)
     }
 
     /// Plaintext connection, for the backup data of a task that does not encrypt the transfer.
