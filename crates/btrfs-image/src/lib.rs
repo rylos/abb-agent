@@ -286,7 +286,7 @@ impl Filesystem {
         if data.len() != self.sb.nodesize as usize {
             return Err(changed(format!("{} bytes", data.len())));
         }
-        if data[..4] != csum(&data[32..]) {
+        if !self.sb.csum_type.verify(data) {
             return Err(changed("bad checksum".into()));
         }
         let header = NodeHeader::parse(data);
@@ -392,6 +392,9 @@ mod tests {
         assert!(node_layout(&header(8, 0), &leaf).is_err(), "level");
     }
 
+    /// The checksum types supported, by their mkfs.btrfs --csum name.
+    pub(crate) const CSUMS: [(&str, CsumType); 3] = [("crc32c", CsumType::Crc32c), ("xxhash", CsumType::Xxhash64), ("sha256", CsumType::Sha256)];
+
     /// A btrfs made by mkfs.btrfs in a temporary file (None if mkfs.btrfs is missing).
     pub(crate) fn mkfs(name: &str, args: &[&str]) -> Option<std::path::PathBuf> {
         let dir = std::env::temp_dir().join(format!("btrfs-image-test-{}-{name}", std::process::id()));
@@ -407,9 +410,73 @@ mod tests {
     }
 
     #[test]
+    fn nodes_of_each_csum_type() {
+        for (csum, t) in CSUMS {
+            let Some(img) = mkfs(&format!("nodes-{csum}"), &["--csum", csum]) else { return };
+            let fs = Filesystem::open(&img).unwrap();
+            assert_eq!(fs.sb.csum_type, t);
+            let node = fs.read_node(fs.sb.root, 0).unwrap().data;
+            assert!(fs.verify_node(fs.sb.root, 0, &node).is_ok());
+            // Only the checksum counts in the field, as in the kernel.
+            for o in t.size()..32 {
+                let mut n = node.clone();
+                n[o] ^= 1;
+                assert!(fs.verify_node(fs.sb.root, 0, &n).is_ok(), "{csum} byte {o}");
+            }
+            for o in [0, t.size() - 1, 32, 200, node.len() - 1] {
+                let mut n = node.clone();
+                n[o] ^= 1;
+                let r = fs.verify_node(fs.sb.root, 0, &n);
+                assert!(matches!(r, Err(Error::Changed { ref reason, .. }) if reason == "bad checksum"), "{csum} byte {o}: {r:?}");
+            }
+            let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        }
+        if let Some(img) = mkfs("nodes-blake2", &["--csum", "blake2"]) {
+            match Filesystem::open(&img).err() {
+                Some(Error::Unsupported(e)) => assert!(e.contains("blake2b"), "{e}"),
+                e => panic!("blake2: {e:?}"),
+            }
+            let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        }
+    }
+
+    /// The image of a btrfs with files, for each checksum type, must pass `btrfs check` with
+    /// its data checksums and from a superblock copy.
+    #[test]
+    fn image_of_each_csum_type_checks() {
+        for (csum, _) in CSUMS {
+            let dir = std::env::temp_dir().join(format!("btrfs-image-test-{}-image-{csum}", std::process::id()));
+            let root = dir.join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            for i in 0..20 {
+                std::fs::write(root.join(format!("f{i}")), format!("{csum} {i} ").repeat(1000 * (i + 1))).unwrap();
+            }
+            let Some(img) = mkfs(&format!("image-{csum}"), &["--csum", csum, "--rootdir", root.to_str().unwrap()]) else { return };
+            let fs = Filesystem::open(&img).unwrap();
+            let map = usedmap::UsedMap::build(&fs).unwrap();
+            let out = dir.join("out.img");
+            image::write_image(&fs, &capture::Capture::default(), &map, &std::fs::File::create(&out).unwrap()).unwrap();
+            let checks: [&[&str]; 2] = [&["--readonly", "--check-data-csum"], &["--readonly", "--super", "1"]];
+            for args in checks {
+                let check = std::process::Command::new("btrfs").arg("check").args(args).arg(&out).output();
+                if let Ok(c) = check {
+                    assert!(c.status.success(), "{csum} {args:?}: {}{}", String::from_utf8_lossy(&c.stdout), String::from_utf8_lossy(&c.stderr));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn bad_dup_copy_read_from_the_other() {
+        for (csum, _) in CSUMS {
+            bad_dup_copy(csum);
+        }
+    }
+
+    fn bad_dup_copy(csum: &str) {
         use std::os::unix::fs::FileExt;
-        let Some(img) = mkfs("dup", &["-m", "dup"]) else { return };
+        let Some(img) = mkfs(&format!("dup-{csum}"), &["-m", "dup", "--csum", csum]) else { return };
         let fs = Filesystem::open(&img).unwrap();
         let copies = fs.physical(fs.sb.root).unwrap();
         assert_eq!(copies.len(), 2);

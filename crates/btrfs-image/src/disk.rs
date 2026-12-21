@@ -42,7 +42,6 @@ pub const INCOMPAT_METADATA_UUID: u64 = 1 << 10;
 /// no_holes, metadata_uuid, simple_quota. Refused: zoned, extent_tree_v2, raid_stripe_tree and
 /// anything newer, whose trees or allocation this reader does not know.
 pub const INCOMPAT_SUPPORTED: u64 = 0xfff | 1 << 16;
-pub const CSUM_TYPE_CRC32C: u16 = 0;
 /// Size of the superblock's copy of the system chunks.
 const SYS_CHUNK_ARRAY_MAX: u32 = 2048;
 
@@ -76,9 +75,66 @@ pub fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-/// btrfs crc32c of `data`, in its on-disk format (first 4 bytes of the csum field).
-pub fn csum(data: &[u8]) -> [u8; 4] {
-    crc32c::crc32c(data).to_le_bytes()
+/// Checksum algorithm of the filesystem (superblock `csum_type`), for the superblock, every tree
+/// node and every data sector. blake2b (3) would need another crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsumType {
+    Crc32c = 0,
+    Xxhash64 = 1,
+    Sha256 = 2,
+}
+
+impl CsumType {
+    pub fn from_raw(t: u16) -> Result<CsumType, Error> {
+        match t {
+            0 => Ok(CsumType::Crc32c),
+            1 => Ok(CsumType::Xxhash64),
+            2 => Ok(CsumType::Sha256),
+            3 => Err(Error::Unsupported("csum_type 3 (blake2b): only crc32c, xxhash64 and sha256 are supported".into())),
+            _ => Err(Error::Unsupported(format!("csum_type {t} (unknown checksum type, or a damaged superblock)"))),
+        }
+    }
+
+    /// Length of the checksum, at the start of the 32-byte checksum field.
+    pub fn size(self) -> usize {
+        match self {
+            CsumType::Crc32c => 4,
+            CsumType::Xxhash64 => 8,
+            CsumType::Sha256 => 32,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CsumType::Crc32c => "crc32c",
+            CsumType::Xxhash64 => "xxhash64",
+            CsumType::Sha256 => "sha256",
+        }
+    }
+
+    /// Checksum of `data` in its on-disk format (crc32c and xxhash64 little-endian), padded with
+    /// zeros to the 32 bytes of the checksum field.
+    pub fn compute(self, data: &[u8]) -> [u8; 32] {
+        let mut c = [0u8; 32];
+        match self {
+            CsumType::Crc32c => c[..4].copy_from_slice(&crc32c::crc32c(data).to_le_bytes()),
+            CsumType::Xxhash64 => c[..8].copy_from_slice(&xxhash_rust::xxh64::xxh64(data, 0).to_le_bytes()),
+            CsumType::Sha256 => c = <sha2::Sha256 as sha2::Digest>::digest(data).into(),
+        }
+        c
+    }
+
+    /// Whether the checksum field of `block` (a superblock or a tree node, checksummed from byte
+    /// 32 on) is right. Only the first `size()` bytes of the field count, as in the kernel.
+    pub fn verify(self, block: &[u8]) -> bool {
+        block[..self.size()] == self.compute(&block[32..])[..self.size()]
+    }
+
+    /// Writes the checksum field of `block`, zeroed after the checksum.
+    pub fn stamp(self, block: &mut [u8]) {
+        let c = self.compute(&block[32..]);
+        block[..32].copy_from_slice(&c);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,7 +168,7 @@ pub struct Superblock {
     pub sys_chunk_array_size: u32,
     pub chunk_root_generation: u64,
     pub incompat_flags: u64,
-    pub csum_type: u16,
+    pub csum_type: CsumType,
     pub root_level: u8,
     pub chunk_root_level: u8,
     pub log_root_level: u8,
@@ -124,7 +180,9 @@ impl Superblock {
         if raw.len() != SUPER_SIZE || &raw[0x40..0x48] != MAGIC {
             return Err(Error::Format("superblock magic missing".into()));
         }
-        if raw[..4] != csum(&raw[32..]) {
+        // The type first, as the kernel does: the checksum can only be verified with it.
+        let csum_type = CsumType::from_raw(u16_at(&raw, 0xc4))?;
+        if !csum_type.verify(&raw) {
             return Err(Error::Format("bad superblock checksum".into()));
         }
         let fsid: [u8; 16] = raw[0x20..0x30].try_into().unwrap();
@@ -150,16 +208,13 @@ impl Superblock {
             sys_chunk_array_size: u32_at(&raw, 0xa0),
             chunk_root_generation: u64_at(&raw, 0xa4),
             incompat_flags,
-            csum_type: u16_at(&raw, 0xc4),
+            csum_type,
             root_level: raw[0xc6],
             chunk_root_level: raw[0xc7],
             log_root_level: raw[0xc8],
             devid: u64_at(&raw, 0xc9),
             raw,
         };
-        if sb.csum_type != CSUM_TYPE_CRC32C {
-            return Err(Error::Unsupported(format!("csum_type {} (only crc32c supported)", sb.csum_type)));
-        }
         if sb.num_devices != 1 {
             return Err(Error::Unsupported(format!("{} devices in the filesystem (only 1 supported)", sb.num_devices)));
         }
@@ -195,9 +250,7 @@ impl Superblock {
         raw[0x30..0x38].copy_from_slice(&mirror_offset.to_le_bytes());
         raw[0x60..0x68].fill(0); // log_root
         raw[0xc8] = 0; // log_root_level
-        let c = csum(&raw[32..]);
-        raw[..32].fill(0);
-        raw[..4].copy_from_slice(&c);
+        self.csum_type.stamp(&mut raw);
         raw
     }
 }
@@ -285,9 +338,83 @@ mod tests {
         put(&mut b, 0x94, &16384u32.to_le_bytes());
         put(&mut b, 0xbc, &(1u64 | 1 << 8).to_le_bytes());
         f(&mut b);
-        let c = csum(&b[32..]);
-        put(&mut b, 0, &c);
+        // The checksum of the type `f` set (crc32c for a type not supported).
+        CsumType::from_raw(u16_at(&b, 0xc4)).unwrap_or(CsumType::Crc32c).stamp(&mut b);
         b
+    }
+
+    const TYPES: [CsumType; 3] = [CsumType::Crc32c, CsumType::Xxhash64, CsumType::Sha256];
+
+    #[test]
+    fn csum_types() {
+        for (t, size) in TYPES.into_iter().zip([4, 8, 32]) {
+            assert_eq!((CsumType::from_raw(t as u16).unwrap(), t.size()), (t, size));
+        }
+        let refused = |t: u16| match CsumType::from_raw(t) {
+            Err(Error::Unsupported(e)) => e,
+            r => panic!("csum_type {t}: {r:?}"),
+        };
+        assert_eq!(refused(3), "csum_type 3 (blake2b): only crc32c, xxhash64 and sha256 are supported");
+        assert_eq!(refused(4), "csum_type 4 (unknown checksum type, or a damaged superblock)");
+        assert!(refused(0xffff).starts_with("csum_type 65535 "));
+        // Known answers, in the on-disk format; the rest of the field is zero.
+        let crc = CsumType::Crc32c.compute(b"123456789");
+        assert_eq!(crc[..4], 0xe306_9283u32.to_le_bytes());
+        assert_eq!(crc[4..], [0; 28]);
+        assert_eq!(CsumType::Xxhash64.compute(b"")[..8], 0xef46_db37_51d8_e999u64.to_le_bytes());
+        let xx = CsumType::Xxhash64.compute(b"abc");
+        assert_eq!(xx[..8], 0x44bc_2cf5_ad77_0999u64.to_le_bytes());
+        assert_eq!(xx[8..], [0; 24]);
+        let sha: String = CsumType::Sha256.compute(b"abc").iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn superblock_of_each_csum_type() {
+        for t in TYPES {
+            let raw = sb_raw(|b| put(b, 0xc4, &(t as u16).to_le_bytes()));
+            assert_eq!(Superblock::parse(raw.clone()).unwrap().csum_type, t);
+            // Only the checksum counts in the field, as in the kernel.
+            for o in t.size()..32 {
+                let mut b = raw.clone();
+                b[o] ^= 1;
+                assert!(Superblock::parse(b).is_ok(), "{} byte {o}", t.name());
+            }
+            for o in [0, t.size() - 1, 32, 0x100, SUPER_SIZE - 1] {
+                let mut b = raw.clone();
+                b[o] ^= 1;
+                assert!(matches!(Superblock::parse(b), Err(Error::Format(e)) if e == "bad superblock checksum"), "{} byte {o}", t.name());
+            }
+            // The checksum of another type.
+            for other in TYPES.into_iter().filter(|&o| o != t) {
+                let mut b = raw.clone();
+                other.stamp(&mut b);
+                assert!(matches!(Superblock::parse(b), Err(Error::Format(_))), "{} with {}", t.name(), other.name());
+            }
+        }
+    }
+
+    #[test]
+    fn superblock_copies_without_log() {
+        for t in TYPES {
+            let mut raw = sb_raw(|b| {
+                put(b, 0xc4, &(t as u16).to_le_bytes());
+                put(b, 0x60, &(5u64 << 20).to_le_bytes());
+                b[0xc8] = 1;
+            });
+            raw[t.size()..32].fill(0xee);
+            let sb = Superblock::parse(raw).unwrap();
+            for m in SUPER_MIRRORS {
+                let copy = sb.without_log(m);
+                assert_eq!(copy[..32], t.compute(&copy[32..]), "{}", t.name());
+                let c = Superblock::parse(copy).unwrap();
+                assert_eq!((c.bytenr, c.log_root, c.log_root_level, c.csum_type), (m, 0, 0, t));
+            }
+        }
+        // crc32c: the field as it always was, crc32c little-endian then zeros.
+        let copy = Superblock::parse(sb_raw(|_| {})).unwrap().without_log(SUPER_MIRRORS[1]);
+        assert_eq!(copy[..4], crc32c::crc32c(&copy[32..]).to_le_bytes());
+        assert_eq!(copy[4..32], [0; 28]);
     }
 
     #[test]
@@ -305,6 +432,23 @@ mod tests {
         }
         let sys = |n: u32| Superblock::parse(sb_raw(|b| put(b, 0xa0, &n.to_le_bytes()))).unwrap().sys_chunk_array().len();
         assert_eq!(sys(2048), 2048);
+    }
+
+    #[test]
+    fn csum_type_read_before_checksum() {
+        // A checksum field that cannot be checked (blake2b, or damage) still gives the type in
+        // the error.
+        for t in [3u16, 4, 0x100, 0xffff] {
+            let mut b = sb_raw(|b| put(b, 0xc4, &t.to_le_bytes()));
+            b[0] ^= 0xff;
+            match Superblock::parse(b) {
+                Err(Error::Unsupported(e)) => assert!(e.starts_with(&format!("csum_type {t} ")), "{e}"),
+                r => panic!("csum_type {t}: {r:?}"),
+            }
+        }
+        let mut b = sb_raw(|_| {});
+        b[0x100] ^= 1;
+        assert!(matches!(Superblock::parse(b), Err(Error::Format(e)) if e == "bad superblock checksum"));
     }
 
     fn chunk(kind: u64, stripes: &[u64]) -> Vec<u8> {

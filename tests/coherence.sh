@@ -1,6 +1,7 @@
 #!/bin/bash
 # Consistency test of btrfs-imagetest on a scratch btrfs in a loop device.
 # Usage: sudo tests/coherence.sh <work dir> [pause_ms]
+# A checksum type other than crc32c: sudo BTRFS_CSUM=sha256 tests/coherence.sh … (or xxhash).
 # Result: btrfs check on the image, scrub (checksums of all blocks) and sha256 comparison
 # of the snapshot contents between the original filesystem and the image.
 set -euo pipefail
@@ -26,7 +27,8 @@ trap cleanup EXIT
 
 truncate -s 4G "$WORK/fs.img"
 LOOP=$(losetup -f --show "$WORK/fs.img")
-mkfs.btrfs -q -f -m dup -d single "$LOOP"
+mkfs.btrfs -q -f -m dup -d single ${BTRFS_CSUM:+--csum "$BTRFS_CSUM"} "$LOOP"
+echo "btrfs checksum: ${BTRFS_CSUM:-crc32c}"
 mount -o compress=zstd:3 "$LOOP" "$TOP"
 
 btrfs -q subvolume create "$TOP/@"

@@ -294,10 +294,43 @@ impl<'a> Editor<'a> {
     pub fn finish(self) -> HashMap<u64, Vec<u8>> {
         let mut out = self.changed;
         for n in out.values_mut() {
-            let c = csum(&n[32..]);
-            n[..32].fill(0);
-            n[..4].copy_from_slice(&c);
+            self.fs.sb.csum_type.stamp(n);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_nodes_get_the_checksum_of_the_filesystem() {
+        use std::os::unix::fs::FileExt;
+        for (csum, t) in crate::tests::CSUMS {
+            let Some(img) = crate::tests::mkfs(&format!("edit-{csum}"), &["--csum", csum]) else { return };
+            let fs = Filesystem::open(&img).unwrap();
+            // Access time of the top directory (inode 256) of the default subvolume (tree 5).
+            let (tree, _) = fs.tree_root(5).unwrap();
+            let mut ed = Editor::new(&fs);
+            let inode = Key { objectid: 256, kind: 1, offset: 0 };
+            ed.update(tree, inode, |item| item[112..120].copy_from_slice(&1u64.to_le_bytes())).unwrap();
+            let nodes = ed.finish();
+            assert_eq!(nodes.len(), 1);
+            let f = std::fs::OpenOptions::new().write(true).open(&img).unwrap();
+            for (&logical, n) in &nodes {
+                assert_eq!(n[..32], t.compute(&n[32..]), "{csum}");
+                assert!(fs.verify_node(logical, 0, n).is_ok(), "{csum}");
+                for phys in fs.physical(logical).unwrap() {
+                    f.write_all_at(n, phys).unwrap();
+                }
+            }
+            drop(f);
+            let check = std::process::Command::new("btrfs").args(["check", "--readonly"]).arg(&img).output();
+            if let Ok(c) = check {
+                assert!(c.status.success(), "{csum}: {}{}", String::from_utf8_lossy(&c.stdout), String::from_utf8_lossy(&c.stderr));
+            }
+            let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        }
     }
 }

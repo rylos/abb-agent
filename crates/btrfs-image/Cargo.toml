@@ -10,3 +10,5 @@ description = "Read-only access to btrfs from the raw device: map of used blocks
 crc32c = "0.6"
 libc = "0.2"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+sha2 = "0.10"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }

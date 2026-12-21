@@ -515,8 +515,14 @@ mod tests {
 
     #[test]
     fn restore_exclusion_by_id_and_consistent() {
+        for (csum, _) in crate::tests::CSUMS {
+            restore_exclusion(csum);
+        }
+    }
+
+    fn restore_exclusion(csum: &str) {
         use std::os::unix::fs::FileExt;
-        let dir = std::env::temp_dir().join(format!("btrfs-image-test-{}-exclude", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("btrfs-image-test-{}-exclude-{csum}", std::process::id()));
         let root = dir.join("root");
         std::fs::create_dir_all(root.join("keep")).unwrap();
         for i in 0..1500 {
@@ -529,7 +535,7 @@ mod tests {
         let img = dir.join("fs.img");
         std::fs::File::create(&img).unwrap().set_len(256 << 20).unwrap();
         let ok = std::process::Command::new("mkfs.btrfs")
-            .args(["-q", "-f", "--rootdir"])
+            .args(["-q", "-f", "--csum", csum, "--rootdir"])
             .arg(&root)
             .args(["--subvol", "g*", "--subvol", "games"])
             .arg(&img)
