@@ -72,10 +72,10 @@ fn csum_value(c: &[u8]) -> u64 {
 }
 
 /// A checksum as usually written: crc32c and xxhash64 as numbers (stored little-endian),
-/// sha256 as its bytes.
+/// sha256 and blake2b as their bytes.
 fn hex(csum_type: CsumType, c: &[u8]) -> String {
     match csum_type {
-        CsumType::Sha256 => c.iter().map(|b| format!("{b:02x}")).collect(),
+        CsumType::Sha256 | CsumType::Blake2b => c.iter().map(|b| format!("{b:02x}")).collect(),
         _ => c.iter().rev().map(|b| format!("{b:02x}")).collect(),
     }
 }
@@ -638,11 +638,13 @@ mod tests {
             assert_eq!(csum_value(&c[..8]), x & !UNCOVERED);
             assert_eq!(csum_value(&c), x & !UNCOVERED);
         }
-        // In the log: crc32c and xxhash64 as numbers, sha256 as its bytes.
+        // In the log: crc32c and xxhash64 as numbers, sha256 and blake2b as their bytes.
         assert_eq!(hex(CsumType::Crc32c, &CsumType::Crc32c.compute(b"123456789")[..4]), "e3069283");
         assert_eq!(hex(CsumType::Xxhash64, &CsumType::Xxhash64.compute(b"abc")[..8]), "44bc2cf5ad770999");
         let sha = hex(CsumType::Sha256, &CsumType::Sha256.compute(b"abc"));
         assert_eq!(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let b2 = hex(CsumType::Blake2b, &CsumType::Blake2b.compute(b"abc"));
+        assert_eq!(b2, "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319");
     }
 
     #[test]
@@ -651,7 +653,7 @@ mod tests {
         let data: Vec<u8> = (0..BLOCK as usize).map(|i| (i * 7 % 251) as u8).collect();
         let r = Range { physical: 0, len: BLOCK, kind: Kind::Data, logical: 1 << 30, generation: 7, salt: 0 };
         let map = UsedMap { excluded_data: Vec::new(), ranges: vec![r], stats: Stats::default() };
-        for t in [CsumType::Crc32c, CsumType::Xxhash64, CsumType::Sha256] {
+        for t in [CsumType::Crc32c, CsumType::Xxhash64, CsumType::Sha256, CsumType::Blake2b] {
             // Sectors without checksums count by their crc32c whatever the filesystem's checksum.
             let expected = data.chunks(4096).enumerate().fold(0u64, |sum, (i, s)| {
                 let v = if i == 0 { csum_value(&t.compute(s)[..t.size()]) } else { crc32c::crc32c(s) as u64 | UNCOVERED };
@@ -670,7 +672,9 @@ mod tests {
         assert_eq!(tree_part(&r, 3, CsumType::Crc32c), Some(before));
         let xx = tree_part(&r, 3, CsumType::Xxhash64).unwrap();
         let sha = tree_part(&r, 3, CsumType::Sha256).unwrap();
-        assert!(xx != before && sha != before && xx != sha);
+        let b2 = tree_part(&r, 3, CsumType::Blake2b).unwrap();
+        // A change between any two types (btrfstune --csum) changes the contribution.
+        assert!(xx != before && sha != before && b2 != before && xx != sha && xx != b2 && sha != b2);
     }
 
     /// A btrfs of checksum type `csum` with files, from mkfs.btrfs --rootdir (None without it).

@@ -76,12 +76,13 @@ pub fn u64_at(b: &[u8], o: usize) -> u64 {
 }
 
 /// Checksum algorithm of the filesystem (superblock `csum_type`), for the superblock, every tree
-/// node and every data sector. blake2b (3) would need another crate.
+/// node and every data sector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CsumType {
     Crc32c = 0,
     Xxhash64 = 1,
     Sha256 = 2,
+    Blake2b = 3,
 }
 
 impl CsumType {
@@ -90,7 +91,7 @@ impl CsumType {
             0 => Ok(CsumType::Crc32c),
             1 => Ok(CsumType::Xxhash64),
             2 => Ok(CsumType::Sha256),
-            3 => Err(Error::Unsupported("csum_type 3 (blake2b): only crc32c, xxhash64 and sha256 are supported".into())),
+            3 => Ok(CsumType::Blake2b),
             _ => Err(Error::Unsupported(format!("csum_type {t} (unknown checksum type, or a damaged superblock)"))),
         }
     }
@@ -101,6 +102,7 @@ impl CsumType {
             CsumType::Crc32c => 4,
             CsumType::Xxhash64 => 8,
             CsumType::Sha256 => 32,
+            CsumType::Blake2b => 32,
         }
     }
 
@@ -109,6 +111,7 @@ impl CsumType {
             CsumType::Crc32c => "crc32c",
             CsumType::Xxhash64 => "xxhash64",
             CsumType::Sha256 => "sha256",
+            CsumType::Blake2b => "blake2b",
         }
     }
 
@@ -120,6 +123,9 @@ impl CsumType {
             CsumType::Crc32c => c[..4].copy_from_slice(&crc32c::crc32c(data).to_le_bytes()),
             CsumType::Xxhash64 => c[..8].copy_from_slice(&xxhash_rust::xxh64::xxh64(data, 0).to_le_bytes()),
             CsumType::Sha256 => c = <sha2::Sha256 as sha2::Digest>::digest(data).into(),
+            // BLAKE2b with a 32-byte digest, as in the kernel (blake2b-256): not BLAKE2b-512 cut
+            // to 32 bytes, which gives other values.
+            CsumType::Blake2b => c = <blake2::Blake2b<blake2::digest::consts::U32> as blake2::Digest>::digest(data).into(),
         }
         c
     }
@@ -343,18 +349,17 @@ mod tests {
         b
     }
 
-    const TYPES: [CsumType; 3] = [CsumType::Crc32c, CsumType::Xxhash64, CsumType::Sha256];
+    const TYPES: [CsumType; 4] = [CsumType::Crc32c, CsumType::Xxhash64, CsumType::Sha256, CsumType::Blake2b];
 
     #[test]
     fn csum_types() {
-        for (t, size) in TYPES.into_iter().zip([4, 8, 32]) {
+        for (t, size) in TYPES.into_iter().zip([4, 8, 32, 32]) {
             assert_eq!((CsumType::from_raw(t as u16).unwrap(), t.size()), (t, size));
         }
         let refused = |t: u16| match CsumType::from_raw(t) {
             Err(Error::Unsupported(e)) => e,
             r => panic!("csum_type {t}: {r:?}"),
         };
-        assert_eq!(refused(3), "csum_type 3 (blake2b): only crc32c, xxhash64 and sha256 are supported");
         assert_eq!(refused(4), "csum_type 4 (unknown checksum type, or a damaged superblock)");
         assert!(refused(0xffff).starts_with("csum_type 65535 "));
         // Known answers, in the on-disk format; the rest of the field is zero.
@@ -367,6 +372,15 @@ mod tests {
         assert_eq!(xx[8..], [0; 24]);
         let sha: String = CsumType::Sha256.compute(b"abc").iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        // blake2b: the two short vectors of btrfs-progs (crypto/hash-vectest.c), "abc", and a 4 KiB
+        // sector, which spans 32 BLAKE2b blocks. BLAKE2b-512 cut to 32 bytes would give 786a02f7…,
+        // 2fc6e69f…, ba80a53f… and 7e5d7483….
+        let b2 = |d: &[u8]| -> String { CsumType::Blake2b.compute(d).iter().map(|b| format!("{b:02x}")).collect() };
+        assert_eq!(b2(b""), "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8");
+        assert_eq!(b2(&(0..64).collect::<Vec<u8>>()), "10d8e6d534b00939843fe9dcc4dae48cdf008f6b8b2b82b156f5404d874887f5");
+        assert_eq!(b2(b"abc"), "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319");
+        let sector: Vec<u8> = (0..4096).map(|i| (i * 7 % 251) as u8).collect();
+        assert_eq!(b2(&sector), "fd6ff374874485c8f6f366a5e2433fc6fceefdb7d657925eee3f38f9dcd4c787");
     }
 
     #[test]
@@ -436,9 +450,9 @@ mod tests {
 
     #[test]
     fn csum_type_read_before_checksum() {
-        // A checksum field that cannot be checked (blake2b, or damage) still gives the type in
-        // the error.
-        for t in [3u16, 4, 0x100, 0xffff] {
+        // A checksum field that cannot be checked (a type from a newer btrfs, or damage) still
+        // gives the type in the error.
+        for t in [4u16, 5, 0x100, 0xffff] {
             let mut b = sb_raw(|b| put(b, 0xc4, &t.to_le_bytes()));
             b[0] ^= 0xff;
             match Superblock::parse(b) {
