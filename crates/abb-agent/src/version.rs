@@ -268,13 +268,13 @@ mod tests {
 
     #[test]
     fn announce_build_override() {
-        assert_eq!(check_override("", 5557), Ok(Override::None));
-        assert_eq!(check_override("5600", 5557), Ok(Override::Use));
+        assert_eq!(check_override("", 5568), Ok(Override::None));
+        assert_eq!(check_override("5600", 5568), Ok(Override::Use));
         // Left over from before an update that announces a newer build: ignored, not an error.
-        assert_eq!(check_override("5500", 5557), Ok(Override::Older));
-        assert!(check_override("55x0", 5557).is_err());
-        assert!(check_override("4400", 5557).is_err());
-        assert!(check_override("15600", 5557).is_err());
+        assert_eq!(check_override("5500", 5568), Ok(Override::Older));
+        assert!(check_override("55x0", 5568).is_err());
+        assert!(check_override("4400", 5568).is_err());
+        assert!(check_override("15600", 5568).is_err());
     }
 
     #[test]
