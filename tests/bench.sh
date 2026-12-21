@@ -4,6 +4,7 @@
 # to btrfs and ext4 (ext4 is excluded, or frozen with `freeze`). With `corrupt` it alters a data sector on disk
 # (underneath btrfs) and expects the checksum verification to report it.
 # Usage: sudo tests/bench.sh <work dir> [corrupt|freeze|swap]
+# A checksum type other than crc32c: sudo BTRFS_CSUM=sha256 tests/bench.sh … (or xxhash).
 set -euo pipefail
 
 WORK=$(realpath -m "${1:?work dir}")
@@ -30,7 +31,8 @@ truncate -s 4G "$WORK/disk.img"
 printf "label: gpt\nsize=64M, type=U\nsize=2G, type=L\nsize=600M, type=L\nsize=300M, type=L\nsize=64M, type=S\n" | sfdisk -q "$WORK/disk.img"
 LOOP=$(losetup -f --show -P "$WORK/disk.img")
 mkfs.vfat -F32 "${LOOP}p1" >/dev/null
-mkfs.btrfs -q -f -m dup -d single "${LOOP}p2"
+mkfs.btrfs -q -f -m dup -d single ${BTRFS_CSUM:+--csum "$BTRFS_CSUM"} "${LOOP}p2"
+echo "btrfs checksum: ${BTRFS_CSUM:-crc32c}"
 mount -o compress=zstd:3 "${LOOP}p2" "$WORK/top"
 mkfs.ext4 -q -F "${LOOP}p3"; mount "${LOOP}p3" "$WORK/ext"
 mkfs.ext3 -q -F "${LOOP}p4"; mkswap -q "${LOOP}p5"

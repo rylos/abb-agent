@@ -66,6 +66,8 @@ dependencies = [
  "crc32c",
  "libc",
  "lz4_flex",
+ "sha2",
+ "xxhash-rust",
 ]
 
 [[package]]

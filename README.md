@@ -23,7 +23,7 @@ no kernel module and no Synology binaries.
 
 | filesystem | backup | incremental | notes |
 |---|---|---|---|
-| **btrfs** | ✅ | ✅ | single device, any subvolume layout (`@`, `@home`, snapper, btrbk…) |
+| **btrfs** | ✅ | ✅ | single device, any subvolume layout (`@`, `@home`, snapper, btrbk…), crc32c, xxhash or sha256 checksums |
 | **ext4** | ✅ | ✅ | mounted read-write too, the root filesystem included: frozen for an instant to capture the metadata |
 | **ext3**, **ext2** | ✅ | ✅ | as ext4 |
 | vfat (EFI system partition), BIOS boot | ✅ | ✅ | copied as they are; a mounted ESP that changes while read makes the backup partial |
@@ -392,6 +392,12 @@ Things that do not work yet, or have not been tested:
   is reported as partial). So is any other filesystem the agent does not read (NTFS, f2fs, exFAT…)
   while it is mounted read-write or held by the kernel; unmounted, it is copied as it is. MBR disks
   are not supported. btrfs quota groups are not updated for excluded subvolumes.
+- **btrfs checksums:** blake2b (`mkfs.btrfs --csum blake2`) is not supported: the backup fails
+  with `unsupported: csum_type 3 (blake2b)`. xxhash and sha256 should work but have not been
+  verified with an ABB server; browsing or restoring files of such a volume from the portal also
+  needs the NAS to read btrfs with that checksum. With sha256, the checksum tree the agent keeps
+  in memory during a backup is eight times as large as with crc32c (about 8 MiB per GiB of data,
+  more on an aged filesystem), and verifying the data sent takes more CPU.
 - **Excluded btrfs subvolumes** are left out by editing their parent directory in the image. When
   that directory shares its metadata with snapshots of other tools (snapper or btrbk snapshots of
   the parent subvolume), editing it would change those snapshots too: the exclusion is then given

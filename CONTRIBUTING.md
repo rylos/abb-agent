@@ -33,6 +33,10 @@ argument:
 - `tests/coherence.sh <dir>` writes an image of a btrfs under write load and checks it with
   `btrfs check`, scrub and file hashes.
 
+`bench.sh`, `exclude.sh` and `coherence.sh` create their btrfs with the default checksum, crc32c;
+`sudo BTRFS_CSUM=sha256 tests/bench.sh <dir>` (or `xxhash`) passes another type to
+`mkfs.btrfs --csum`. Each script prints the type it used.
+
 Please run the relevant ones before sending a pull request that touches the image code. Never run
 experiments against a production ABB server: connecting a device creates a device and a task on
 it.

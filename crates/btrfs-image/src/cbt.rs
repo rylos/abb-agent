@@ -3,9 +3,10 @@
 //!
 //! Data is not re-read: checksummed data uses the checksums from the csum tree; for metadata
 //! nodes the address and allocation transaction are enough (a btrfs node is never modified in
-//! place); only data without checksums (NOCOW files, preallocated extents never written) is
-//! read and run through crc32c. This way in-place writes (NOCOW, preallocated) are detected
-//! too, unlike a comparison based on generations alone.
+//! place, except by a change of checksum type: see `tree_part`); only data without checksums
+//! (NOCOW files, preallocated extents never written) is read and run through crc32c. This way
+//! in-place writes (NOCOW, preallocated) are detected too, unlike a comparison based on
+//! generations alone.
 
 use crate::capture::Capture;
 use crate::disk::*;
@@ -22,7 +23,6 @@ pub const ALWAYS: u64 = u64::MAX;
 const CSUM_TREE_OBJECTID: u64 = 7;
 const EXTENT_CSUM_OBJECTID: u64 = u64::MAX - 9;
 const EXTENT_CSUM_KEY: u8 = 128;
-const CSUM_SIZE: usize = 4;
 const MAGIC: &[u8; 8] = b"ABBCBT01";
 /// Format 2: the header is followed by the owner (u32 length, bytes).
 const MAGIC2: &[u8; 8] = b"ABBCBT02";
@@ -36,6 +36,8 @@ pub struct Digests {
     /// loaded from file, which are only used for comparison.
     covered: Vec<u64>,
     sector: u64,
+    /// Checksum type of the filesystem (crc32c for tables without `covered`, never verified).
+    csum_type: CsumType,
 }
 
 fn mix(x: u64) -> u64 {
@@ -48,10 +50,34 @@ fn mix(x: u64) -> u64 {
 
 /// Contribution of tree node `r` to block `block`, if the node lies in it. A node not aligned
 /// to the node size (btrfs-convert of old, BTRFS_FS_UNALIGNED_TREE_BLOCK) can straddle two
-/// blocks: it counts in both, or a change in the second would go unseen.
-fn tree_part(r: &crate::usedmap::Range, block: u64) -> Option<u64> {
+/// blocks: it counts in both, or a change in the second would go unseen. The checksum type
+/// counts too (nothing for crc32c): a change of type rewrites every node in place, at the same
+/// address and generation.
+fn tree_part(r: &crate::usedmap::Range, block: u64, csum_type: CsumType) -> Option<u64> {
+    let tag = match csum_type {
+        CsumType::Crc32c => 0,
+        t => mix(t as u64),
+    };
     (r.physical / BLOCK <= block && (r.physical + r.len - 1) / BLOCK >= block)
-        .then(|| mix(r.physical ^ mix(r.logical ^ mix(r.generation ^ r.salt))))
+        .then(|| mix(r.physical ^ mix(r.logical ^ mix(r.generation ^ r.salt ^ tag))))
+}
+
+/// Value of a data checksum in the fingerprints: crc32c as it is, a wider checksum by its first
+/// 8 bytes without the UNCOVERED bit, so that it never matches a sector without checksums.
+fn csum_value(c: &[u8]) -> u64 {
+    match c.len() {
+        4 => u32::from_le_bytes(c.try_into().unwrap()) as u64,
+        _ => u64::from_le_bytes(c[..8].try_into().unwrap()) & !UNCOVERED,
+    }
+}
+
+/// A checksum as usually written: crc32c and xxhash64 as numbers (stored little-endian),
+/// sha256 as its bytes.
+fn hex(csum_type: CsumType, c: &[u8]) -> String {
+    match csum_type {
+        CsumType::Sha256 => c.iter().map(|b| format!("{b:02x}")).collect(),
+        _ => c.iter().rev().map(|b| format!("{b:02x}")).collect(),
+    }
 }
 
 impl Digests {
@@ -66,10 +92,12 @@ impl Digests {
     pub fn compute(fs: &Filesystem, cap: &Capture, map: &UsedMap) -> Result<Digests, Error> {
         let sector = fs.sb.sectorsize as u64;
         let nsect = fs.sb.total_bytes.div_ceil(sector) as usize;
+        let csum_type = fs.sb.csum_type;
         let mut d = Digests {
             table: vec![0; fs.sb.total_bytes.div_ceil(BLOCK) as usize],
             covered: vec![0u64; nsect.div_ceil(64)],
             sector,
+            csum_type,
         };
 
         for r in &map.ranges {
@@ -83,7 +111,7 @@ impl Digests {
                     for b in r.physical / BLOCK..=(r.physical + r.len - 1) / BLOCK {
                         let t = &mut d.table[b as usize];
                         if *t != ALWAYS {
-                            *t = t.wrapping_add(tree_part(r, b).unwrap_or(0));
+                            *t = t.wrapping_add(tree_part(r, b, csum_type).unwrap_or(0));
                         }
                     }
                 }
@@ -125,10 +153,13 @@ impl Digests {
                                 if key.objectid != EXTENT_CSUM_OBJECTID || key.kind != EXTENT_CSUM_KEY {
                                     continue;
                                 }
+                                if data.len() % csum_type.size() != 0 {
+                                    return Err(Error::Format(format!("csum item at {} of {} bytes", key.offset, data.len())));
+                                }
                                 let ch = fs.chunk_of(key.offset)?;
                                 // Checksums of data left out of the image do not count.
                                 let mut xi = x.partition_point(|d| d.0 + d.1 <= key.offset);
-                                for (k, c) in data.as_chunks::<CSUM_SIZE>().0.iter().enumerate() {
+                                for (k, c) in data.chunks_exact(csum_type.size()).enumerate() {
                                     let logical = key.offset + k as u64 * sector;
                                     while x.get(xi).is_some_and(|d| d.0 + d.1 <= logical) {
                                         xi += 1;
@@ -137,7 +168,7 @@ impl Digests {
                                         continue;
                                     }
                                     let ch = if logical < ch.logical + ch.length { ch } else { fs.chunk_of(logical)? };
-                                    let csum = u32::from_le_bytes(*c) as u64;
+                                    let csum = csum_value(c);
                                     for st in &ch.stripes {
                                         let phys = st + (logical - ch.logical);
                                         let t = &table[(phys / BLOCK) as usize];
@@ -203,7 +234,7 @@ impl Digests {
 
     /// Table computed elsewhere (e.g. ext, from the data read while sending).
     pub fn from_table(table: Vec<u64>) -> Digests {
-        Digests { table, covered: Vec::new(), sector: 0 }
+        Digests { table, covered: Vec::new(), sector: 0, csum_type: CsumType::Crc32c }
     }
 
     fn is_covered(&self, s: u64) -> bool {
@@ -231,15 +262,19 @@ impl Digests {
             }
             match r.kind {
                 Kind::Tree => {
-                    sum = sum.wrapping_add(tree_part(r, block as u64).unwrap_or(0));
+                    sum = sum.wrapping_add(tree_part(r, block as u64, self.csum_type).unwrap_or(0));
                 }
                 Kind::Data => {
                     let (rs, re) = (r.physical.max(start), (r.physical + r.len).min(end));
                     let mut p = rs;
                     while p < re {
                         let o = (p - start) as usize;
-                        let crc = crc32c::crc32c(&data[o..o + self.sector as usize]) as u64;
-                        let v = if self.is_covered(p / self.sector) { crc } else { crc | UNCOVERED };
+                        let s = &data[o..o + self.sector as usize];
+                        let v = if self.is_covered(p / self.sector) {
+                            csum_value(&self.csum_type.compute(s)[..self.csum_type.size()])
+                        } else {
+                            crc32c::crc32c(s) as u64 | UNCOVERED
+                        };
                         sum = sum.wrapping_add(mix(p ^ mix(v)));
                         p += self.sector;
                     }
@@ -270,18 +305,19 @@ impl Digests {
         let first = map.ranges.partition_point(|r| r.physical + r.len <= start.saturating_sub(128 << 20));
         let ranges: Vec<_> = map.ranges[first..].iter().take_while(|r| r.physical < end).filter(|r| r.physical + r.len > start).collect();
         // Checksums in the backed-up transaction of the data sectors of the block, by physical sector.
+        let (t, size) = (self.csum_type, self.csum_type.size());
         let mut expected = std::collections::HashMap::new();
         if let Ok((root, generation)) = fs.tree_root(CSUM_TREE_OBJECTID) {
             let _ = fs.walk(root, generation, &mut |_, key, item| {
                 if key.objectid != EXTENT_CSUM_OBJECTID || key.kind != EXTENT_CSUM_KEY {
                     return Ok(());
                 }
-                for (k, c) in item.as_chunks::<CSUM_SIZE>().0.iter().enumerate() {
+                for (k, c) in item.chunks_exact(size).enumerate() {
                     let logical = key.offset + k as u64 * self.sector;
                     for r in ranges.iter().filter(|r| r.kind == Kind::Data && logical >= r.logical && logical < r.logical + r.len) {
                         let p = r.physical + (logical - r.logical);
                         if p >= start && p < end {
-                            expected.insert(p, u32::from_le_bytes(*c));
+                            expected.insert(p, c.to_vec());
                         }
                     }
                 }
@@ -307,17 +343,19 @@ impl Digests {
             let mut p = rs;
             while p < re {
                 let o = (p - start) as usize;
-                let sent = crc32c::crc32c(&data[o..o + self.sector as usize]);
-                let disk = crc32c::crc32c(&now[o..o + self.sector as usize]);
+                let sent = &t.compute(&data[o..o + self.sector as usize])[..size];
+                let disk = &t.compute(&now[o..o + self.sector as usize])[..size];
                 out += &format!(
-                    "\n    sector {p}: {} crc {sent:08x}{}",
+                    "\n    sector {p}: {} {} {}{}",
                     match expected.get(&p) {
-                        Some(&e) if e == sent => "csum ok".to_string(),
-                        Some(&e) => format!("csum {e:08x} MISMATCH"),
+                        Some(e) if e == sent => "csum ok".to_string(),
+                        Some(e) => format!("csum {} MISMATCH", hex(t, e)),
                         None if self.is_covered(p / self.sector) => "csum not found".to_string(),
                         None => "no csum".to_string(),
                     },
-                    if !reread { ", re-read failed".to_string() } else if disk != sent { format!(", now {disk:08x} on disk") } else { String::new() }
+                    t.name(),
+                    hex(t, sent),
+                    if !reread { ", re-read failed".to_string() } else if disk != sent { format!(", now {} on disk", hex(t, disk)) } else { String::new() }
                 );
                 p += self.sector;
             }
@@ -502,7 +540,7 @@ impl Digests {
         if table.len() as u64 != meta.len {
             return Err(std::io::Error::other("truncated CBT file"));
         }
-        Ok((Digests { table, covered: Vec::new(), sector: 0 }, meta))
+        Ok((Digests { table, covered: Vec::new(), sector: 0, csum_type: CsumType::Crc32c }, meta))
     }
 }
 
@@ -564,23 +602,180 @@ mod tests {
 
     #[test]
     fn straddling_node_counts_in_both_blocks() {
+        let crc = CsumType::Crc32c;
         let node = Range { physical: BLOCK - 4096, len: 16384, kind: Kind::Tree, logical: 1 << 30, generation: 7, salt: 0 };
-        assert!(tree_part(&node, 0).is_some());
-        assert!(tree_part(&node, 1).is_some());
-        assert!(tree_part(&node, 2).is_none());
+        assert!(tree_part(&node, 0, crc).is_some());
+        assert!(tree_part(&node, 1, crc).is_some());
+        assert!(tree_part(&node, 2, crc).is_none());
         let aligned = Range { physical: 2 * BLOCK, ..node };
-        assert_eq!((tree_part(&aligned, 1), tree_part(&aligned, 3)), (None, None));
-        assert!(tree_part(&aligned, 2).is_some());
+        assert_eq!((tree_part(&aligned, 1, crc), tree_part(&aligned, 3, crc)), (None, None));
+        assert!(tree_part(&aligned, 2, crc).is_some());
 
         // verify_block of the second block expects the node's contribution, as computed.
         let map = UsedMap { excluded_data: Vec::new(), ranges: vec![node], stats: Stats::default() };
-        let table = vec![tree_part(&node, 0).unwrap(), tree_part(&node, 1).unwrap(), 0];
-        let d = Digests { table, covered: vec![0; 8], sector: 4096 };
+        let table = vec![tree_part(&node, 0, crc).unwrap(), tree_part(&node, 1, crc).unwrap(), 0];
+        let d = Digests { table, covered: vec![0; 8], sector: 4096, csum_type: crc };
         let data = vec![0u8; BLOCK as usize];
         assert!(d.verify_block(&map, 1, &data).is_ok());
         assert!(d.verify_block(&map, 0, &data).is_ok());
         // Same node, another generation: the second block changes too.
         let moved = Range { generation: 8, ..node };
-        assert_ne!(tree_part(&moved, 1), tree_part(&node, 1));
+        assert_ne!(tree_part(&moved, 1, crc), tree_part(&node, 1, crc));
+    }
+
+    #[test]
+    fn checksum_values() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..10000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mut c = [0u8; 32];
+            c[..8].copy_from_slice(&x.to_le_bytes());
+            c[8..16].copy_from_slice(&(!x).to_le_bytes());
+            // crc32c as it always counted; wider checksums never with the UNCOVERED bit.
+            assert_eq!(csum_value(&c[..4]), x as u32 as u64);
+            assert_eq!(csum_value(&c[..8]), x & !UNCOVERED);
+            assert_eq!(csum_value(&c), x & !UNCOVERED);
+        }
+        // In the log: crc32c and xxhash64 as numbers, sha256 as its bytes.
+        assert_eq!(hex(CsumType::Crc32c, &CsumType::Crc32c.compute(b"123456789")[..4]), "e3069283");
+        assert_eq!(hex(CsumType::Xxhash64, &CsumType::Xxhash64.compute(b"abc")[..8]), "44bc2cf5ad770999");
+        let sha = hex(CsumType::Sha256, &CsumType::Sha256.compute(b"abc"));
+        assert_eq!(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn data_sectors_by_checksum_type() {
+        // One block of data: its first sector has a checksum, the others none (NOCOW, prealloc).
+        let data: Vec<u8> = (0..BLOCK as usize).map(|i| (i * 7 % 251) as u8).collect();
+        let r = Range { physical: 0, len: BLOCK, kind: Kind::Data, logical: 1 << 30, generation: 7, salt: 0 };
+        let map = UsedMap { excluded_data: Vec::new(), ranges: vec![r], stats: Stats::default() };
+        for t in [CsumType::Crc32c, CsumType::Xxhash64, CsumType::Sha256] {
+            // Sectors without checksums count by their crc32c whatever the filesystem's checksum.
+            let expected = data.chunks(4096).enumerate().fold(0u64, |sum, (i, s)| {
+                let v = if i == 0 { csum_value(&t.compute(s)[..t.size()]) } else { crc32c::crc32c(s) as u64 | UNCOVERED };
+                sum.wrapping_add(mix((i as u64 * 4096) ^ mix(v)))
+            });
+            let d = Digests { table: vec![expected], covered: vec![1], sector: 4096, csum_type: t };
+            assert!(d.verify_block(&map, 0, &data).is_ok(), "{}", t.name());
+        }
+    }
+
+    #[test]
+    fn tree_parts_by_checksum_type() {
+        let r = Range { physical: 3 * BLOCK, len: 16384, kind: Kind::Tree, logical: 5 << 30, generation: 42, salt: 0x1234_5678_9abc_def1 };
+        // crc32c: the contribution as it always was, so saved tables stay valid.
+        let before = mix(r.physical ^ mix(r.logical ^ mix(r.generation ^ r.salt)));
+        assert_eq!(tree_part(&r, 3, CsumType::Crc32c), Some(before));
+        let xx = tree_part(&r, 3, CsumType::Xxhash64).unwrap();
+        let sha = tree_part(&r, 3, CsumType::Sha256).unwrap();
+        assert!(xx != before && sha != before && xx != sha);
+    }
+
+    /// A btrfs of checksum type `csum` with files, from mkfs.btrfs --rootdir (None without it).
+    fn mkfs_with_files(name: &str, csum: &str) -> Option<std::path::PathBuf> {
+        let root = std::env::temp_dir().join(format!("btrfs-image-test-{}-{name}", std::process::id())).join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for i in 0..8 {
+            let data: Vec<u8> = (0..(i + 1) * 40000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            std::fs::write(root.join(format!("f{i}")), data).unwrap();
+        }
+        crate::tests::mkfs(name, &["--csum", csum, "--rootdir", root.to_str().unwrap()])
+    }
+
+    /// Every used block of the btrfs in `img` passes `verify_block` as read for sending; then a
+    /// byte changed in the first data sector with a checksum (`covered`), or without one, must
+    /// fail it. Returns the log of that failure.
+    fn verify_then_corrupt(img: &std::path::Path, t: CsumType, covered: bool) -> String {
+        use crate::image::fill_window;
+        let fs = Filesystem::open(img).unwrap();
+        let map = UsedMap::build(&fs).unwrap();
+        let cap = Capture::default();
+        let d = Digests::compute(&fs, &cap, &map).unwrap();
+        assert_eq!(d.csum_type, t);
+        let mut corrupt: Option<(usize, Vec<u8>, usize)> = None;
+        for b in (0..d.table.len()).filter(|&b| d.used(b)) {
+            let start = b as u64 * BLOCK;
+            let mut buf = vec![0u8; (fs.sb.total_bytes - start).min(BLOCK) as usize];
+            fs.read_at(&mut buf, start).unwrap();
+            assert!(fill_window(&fs, &cap, &map, start, &mut buf).unwrap());
+            d.verify_block(&map, b, &buf).unwrap();
+            let sector = map.ranges.iter().filter(|r| r.kind == Kind::Data).find_map(|r| {
+                (r.physical.max(start)..(r.physical + r.len).min(start + BLOCK))
+                    .step_by(d.sector as usize)
+                    .find(|&p| d.is_covered(p / d.sector) == covered)
+            });
+            if let (None, Some(p)) = (corrupt.as_ref(), sector) {
+                corrupt = Some((b, buf, (p - start) as usize));
+            }
+        }
+        let (b, mut buf, o) = corrupt.unwrap_or_else(|| panic!("{}: no data sector with covered = {covered}", t.name()));
+        buf[o + 100] ^= 1;
+        assert!(matches!(d.verify_block(&map, b, &buf), Err(Error::Format(_))), "{}", t.name());
+        d.explain_block(&fs, &cap, &map, b, &buf)
+    }
+
+    /// Cuts the first checksum item of the btrfs in `img` to `keep(its length)` bytes, on every
+    /// copy of its node.
+    fn cut_first_csum_item(img: &std::path::Path, keep: impl Fn(usize) -> usize) {
+        use std::os::unix::fs::FileExt;
+        let fs = Filesystem::open(img).unwrap();
+        let (root, _) = fs.tree_root(CSUM_TREE_OBJECTID).unwrap();
+        let mut ed = crate::edit::Editor::new(&fs);
+        let (key, item) = ed.find_first(root, EXTENT_CSUM_OBJECTID, EXTENT_CSUM_KEY).unwrap().unwrap();
+        ed.replace(root, key, &item[..keep(item.len())]).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(img).unwrap();
+        for (logical, node) in ed.finish() {
+            for phys in fs.physical(logical).unwrap() {
+                f.write_all_at(&node, phys).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn data_verified_with_each_checksum_type() {
+        for (csum, t) in crate::tests::CSUMS {
+            let Some(img) = mkfs_with_files(&format!("cbt-{csum}"), csum) else { return };
+            let why = verify_then_corrupt(&img, t, true);
+            // Only the changed sector, with the checksums of the filesystem's type.
+            assert_eq!(why.matches("MISMATCH").count(), 1, "{csum}: {why}");
+            assert!(why.contains("csum ok") && why.contains(t.name()), "{csum}: {why}");
+            let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn data_without_checksums_verified_with_each_checksum_type() {
+        for (csum, t) in crate::tests::CSUMS {
+            let Some(img) = mkfs_with_files(&format!("cbt-nocsum-{csum}"), csum) else { return };
+            // Half of the sectors of the first item lose their checksums, as NOCOW data has none.
+            cut_first_csum_item(&img, |len| len / t.size() / 2 * t.size());
+            let why = verify_then_corrupt(&img, t, false);
+            assert!(why.contains("no csum") && !why.contains("MISMATCH"), "{csum}: {why}");
+            let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn csum_item_of_a_wrong_size_refused() {
+        for (csum, _) in crate::tests::CSUMS {
+            let Some(img) = mkfs_with_files(&format!("cbt-item-{csum}"), csum) else { return };
+            // One byte short: never a multiple of 4, 8 or 32.
+            cut_first_csum_item(&img, |len| len - 1);
+            let fs = Filesystem::open(&img).unwrap();
+            let map = UsedMap::build(&fs).unwrap();
+            let r = Digests::compute(&fs, &Capture::default(), &map);
+            assert!(matches!(r, Err(Error::Format(e)) if e.starts_with("csum item at")), "{csum}");
+            let _ = std::fs::remove_dir_all(img.parent().unwrap());
+        }
     }
 }
