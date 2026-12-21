@@ -124,6 +124,11 @@ impl Superblock {
         if raw.len() != SUPER_SIZE || &raw[0x40..0x48] != MAGIC {
             return Err(Error::Format("superblock magic missing".into()));
         }
+        // The type first, as the kernel does: the checksum can only be verified with it.
+        let csum_type = u16_at(&raw, 0xc4);
+        if csum_type != CSUM_TYPE_CRC32C {
+            return Err(Error::Unsupported(format!("csum_type {csum_type} (only crc32c supported)")));
+        }
         if raw[..4] != csum(&raw[32..]) {
             return Err(Error::Format("bad superblock checksum".into()));
         }
@@ -150,16 +155,13 @@ impl Superblock {
             sys_chunk_array_size: u32_at(&raw, 0xa0),
             chunk_root_generation: u64_at(&raw, 0xa4),
             incompat_flags,
-            csum_type: u16_at(&raw, 0xc4),
+            csum_type,
             root_level: raw[0xc6],
             chunk_root_level: raw[0xc7],
             log_root_level: raw[0xc8],
             devid: u64_at(&raw, 0xc9),
             raw,
         };
-        if sb.csum_type != CSUM_TYPE_CRC32C {
-            return Err(Error::Unsupported(format!("csum_type {} (only crc32c supported)", sb.csum_type)));
-        }
         if sb.num_devices != 1 {
             return Err(Error::Unsupported(format!("{} devices in the filesystem (only 1 supported)", sb.num_devices)));
         }
@@ -305,6 +307,23 @@ mod tests {
         }
         let sys = |n: u32| Superblock::parse(sb_raw(|b| put(b, 0xa0, &n.to_le_bytes()))).unwrap().sys_chunk_array().len();
         assert_eq!(sys(2048), 2048);
+    }
+
+    #[test]
+    fn csum_type_read_before_checksum() {
+        // A checksum field that is not crc32c (another algorithm, or damage) still gives the
+        // type in the error.
+        for t in [1u16, 2, 3, 0x100] {
+            let mut b = sb_raw(|b| put(b, 0xc4, &t.to_le_bytes()));
+            b[0] ^= 0xff;
+            match Superblock::parse(b) {
+                Err(Error::Unsupported(e)) => assert!(e.starts_with(&format!("csum_type {t} ")), "{e}"),
+                r => panic!("csum_type {t}: {r:?}"),
+            }
+        }
+        let mut b = sb_raw(|_| {});
+        b[0x100] ^= 1;
+        assert!(matches!(Superblock::parse(b), Err(Error::Format(e)) if e == "bad superblock checksum"));
     }
 
     fn chunk(kind: u64, stripes: &[u64]) -> Vec<u8> {
