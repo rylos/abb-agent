@@ -349,7 +349,8 @@ Synology's own recovery media works too: the agent reports the device so that it
 
 The server renews the device token when a machine is restored: run
 `sudo abb-agent connect -a <nas> -u <user>` once on the restored system, and the device carries
-on with its task and versions.
+on with its task and versions. Where the hardware UUID cannot be read (some virtual machines), it
+asks whether this is the machine that was paired; without a terminal, `--same-machine` says so.
 
 The agent removes, on its first start, the temporary snapshots that were part of the image.
 Excluded subvolumes are gone in the restored system; `abb-agent-fixup` recreates them empty early
