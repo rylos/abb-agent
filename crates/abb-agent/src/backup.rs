@@ -1,6 +1,7 @@
 //! Running a backup: disks and volumes, device spec, start and completion on the server;
 //! the block stream is in `stream.rs`.
 
+use crate::checksums::{self, Plan};
 use crate::disk::{self, Disk, Fs, Partition};
 use crate::host::now;
 use crate::session::{RunningTask, Session, get_int};
@@ -13,6 +14,7 @@ use crate::volume::Vol;
 use abb_proto::transport::{Error, Result};
 use abb_proto::{Connection, Value};
 use btrfs_image::cbt::{CbtMeta, Digests};
+use btrfs_image::disk::CsumType;
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -221,6 +223,17 @@ fn is_bootable(disks: &[(Disk, Vec<Interval>)]) -> bool {
         })
 }
 
+/// A mounted btrfs volume whose checksum is not crc32c: the NAS, which mounts the volumes mounted
+/// here to check each version, may not read it (`checksums.rs`).
+fn other_checksum(p: &Partition, csum: CsumType) -> bool {
+    csum != CsumType::Crc32c && !p.mount_path.is_empty()
+}
+
+/// Whether each of these volumes (indexes into the volume list) has a base in this backup.
+fn based(volumes: &[usize], prev: Option<&[Option<Digests>]>) -> bool {
+    prev.is_some_and(|d| volumes.iter().all(|&i| d[i].is_some()))
+}
+
 /// Excluded volumes that contain data ("partial" backup); swap does not count.
 fn unsupported<'a>(d: &'a Disk, intervals: &[Interval]) -> Vec<&'a Partition> {
     d.partitions.iter().filter(|p| skip_of(intervals, p) == Some(Skip::Unsupported)).collect()
@@ -267,8 +280,10 @@ pub fn alias(p: &Partition) -> String {
 
 /// `used`: bytes of each disk in use; `transfer`: bytes that this backup reads and sends (all
 /// of the used ones for a full backup, the changed ones for an incremental), the total of the
-/// console's progress bar.
-fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer: &[u64], incremental: bool, start_time: u64, run_name: &str) -> Json {
+/// console's progress bar; `unmountable`: partitions (kernel names) sent that the NAS cannot
+/// mount.
+#[allow(clippy::too_many_arguments)]
+fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer: &[u64], incremental: bool, start_time: u64, run_name: &str, unmountable: &[&str]) -> Json {
     let mut disk_layout = serde_json::Map::new();
     let mut mount_map = serde_json::Map::new();
     let mut images = Vec::new();
@@ -296,8 +311,9 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
                 "volume_name": p.fs_uuid,
             }));
             // The server mounts every volume of the mount map to verify the new version: only
-            // the volumes actually sent may be listed, or the version is marked as failed.
-            if !p.mount_path.is_empty() && skip_of(intervals, p).is_none() {
+            // the volumes actually sent may be listed, or the version is marked as failed. The
+            // same goes for a volume it cannot mount: it is stored, but not listed.
+            if !p.mount_path.is_empty() && skip_of(intervals, p).is_none() && !unmountable.contains(&p.name.as_str()) {
                 mount_map.insert(
                     p.mount_path.clone(),
                     json!({
@@ -1053,8 +1069,40 @@ fn run_inner(
             .collect();
         let to_read: u64 = transfer.iter().sum();
         crate::ui::step(crate::ui::Mark::Ok, &format!("{} to read{}", crate::ui::size(to_read), if prev.is_some() { " (blocks changed since the base version)" } else { "" }));
+        // The NAS mounts the volumes listed in the spec to check the version: a mounted btrfs
+        // volume with a checksum other than crc32c is listed only if it reads it (checksums.rs).
+        let others: Vec<(usize, &Partition, CsumType)> = volume_parts
+            .iter()
+            .zip(&volumes)
+            .enumerate()
+            .filter_map(|(i, (p, v))| match v {
+                Vol::Btrfs { prep, .. } if other_checksum(p, prep.fs.sb.csum_type) => Some((i, p, prep.fs.sb.csum_type)),
+                _ => None,
+            })
+            .collect();
+        let mut unmountable = Vec::new();
+        let mut given = false;
+        if !others.is_empty() {
+            // A test that fails costs the upload: only when each of them has a base.
+            let indexes: Vec<usize> = others.iter().map(|&(i, ..)| i).collect();
+            let plan = checksums::decide(sess, c, based(&indexes, prev), now());
+            let (long, short) = checksums::describe(plan, &checksums::Known::load());
+            let mut csums: Vec<&str> = others.iter().map(|&(.., cs)| cs.name()).collect();
+            csums.sort_unstable();
+            csums.dedup();
+            let names: Vec<String> = others.iter().map(|&(_, p, _)| alias(p)).collect();
+            let what = format!("{}: btrfs with {} checksums", names.join(", "), csums.join(" and "));
+            eprintln!("{what}, {long}");
+            if plan != Plan::Give {
+                crate::ui::step(crate::ui::Mark::Warn, &format!("{what}: {short}"));
+            }
+            given = matches!(plan, Plan::Give | Plan::Test);
+            if !given {
+                unmountable = others.iter().map(|&(_, p, _)| p.name.as_str()).collect();
+            }
+        }
         job.log(c, LOG_UPLOAD_SPEC_START, None);
-        let spec = spec(sess, disks, &used, &transfer, prev.is_some(), start_time, &job.run_name);
+        let spec = spec(sess, disks, &used, &transfer, prev.is_some(), start_time, &job.run_name, &unmountable);
         let mut spec_bytes = serde_json::to_string_pretty(&spec).unwrap().into_bytes();
         spec_bytes.push(b'\n');
         sess.call(
@@ -1092,6 +1140,10 @@ fn run_inner(
             && disks.iter().all(|(d, iv)| unsupported(d, iv).is_empty())
             && volumes.iter().all(|v| !v.incomplete());
         check_complete(if complete { "complete" } else { "partial" })?;
+        // Only now does the version count as a test: its upload is finished.
+        if given {
+            checksums::given(job.result_id, version_id, !complete, now());
+        }
         // The server took the version: the digests become the base for the next incremental.
         raws.save(disks, version_id);
         for ((p, v), t) in volume_parts.iter().zip(&volumes).zip(tables) {
@@ -1281,5 +1333,57 @@ mod tests {
         assert_eq!(t[1].owner, "ds/task/zzvdb-p2-same");
         // The legacy table (by UUID only) could belong to either: never used.
         assert!(!t[0].legacy_ok && !t[1].legacy_ok);
+    }
+
+    #[test]
+    fn a_volume_the_nas_cannot_mount_is_sent_but_not_in_the_mount_map() {
+        let host = crate::host::Host {
+            device_uuid: String::new(),
+            host_name: String::new(),
+            os_name: String::new(),
+            kernel_version: String::new(),
+            time_zone: 0,
+            cpu_number: 1,
+            memory_size: 1,
+        };
+        let sess = Session { state: crate::state::State::default(), host };
+        let mut root = part("zzsda2", 2, 1 << 20, Fs::Btrfs, "r");
+        let mut data = part("zzsda3", 3, 2 << 30, Fs::Ext(4), "d");
+        (root.mount_path, root.mounts, root.read_only) = ("/".into(), vec!["/".into()], false);
+        (data.mount_path, data.mounts, data.read_only) = ("/mnt/data".into(), vec!["/mnt/data".into()], false);
+        let d = disk("zzsda", vec![root, data]);
+        let iv = plan(&d, &mut Vec::new(), &Selection::WholeDevice);
+        let disks = vec![(d, iv)];
+        let build = |unmountable: &[&str]| spec(&sess, &disks, &[0], &[0], false, 0, "run", unmountable);
+        let all = build(&[]);
+        let mounts = |s: &Json| s["device_spec"]["mount_map"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(mounts(&all), ["/", "/mnt/data"]);
+        // Left out of the mount map only: the layout, the volume sent and bootability stay.
+        let some = build(&["zzsda2"]);
+        assert_eq!(mounts(&some), ["/mnt/data"]);
+        assert_eq!(some["device_spec"]["disk_layout"], all["device_spec"]["disk_layout"]);
+        assert_eq!(some["disk_images"], all["disk_images"]);
+        assert_eq!(some["device_spec"]["is_bootable"], true);
+        let root = &some["device_spec"]["disk_layout"]["0"][0];
+        assert_eq!((&root["mount_path"], &root["is_excluded"]), (&json!("/"), &json!(false)));
+    }
+
+    #[test]
+    fn a_test_needs_a_base_for_each_volume() {
+        let prev = [None, Some(Digests::from_table(vec![1])), Some(Digests::from_table(vec![2]))];
+        assert!(based(&[1, 2], Some(&prev)));
+        assert!(!based(&[0, 2], Some(&prev)));
+        assert!(!based(&[1], None));
+    }
+
+    #[test]
+    fn only_mounted_volumes_with_another_checksum_may_be_kept_from_the_nas() {
+        let mut p = part("zzsda2", 2, 1 << 20, Fs::Btrfs, "r");
+        // Not mounted here: never given to the NAS anyway.
+        assert!(!other_checksum(&p, CsumType::Sha256));
+        p.mount_path = "/".into();
+        assert!(other_checksum(&p, CsumType::Sha256));
+        assert!(other_checksum(&p, CsumType::Xxhash64));
+        assert!(!other_checksum(&p, CsumType::Crc32c));
     }
 }

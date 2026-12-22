@@ -62,6 +62,21 @@ pub struct Btrfs {
     /// Subvolumes to leave out of the image: paths from the top-level subvolume, `*` and `?`
     /// allowed (e.g. "@games", "btrbk_snapshots/@games.*"). Nested subvolumes go with them.
     pub exclude_subvolumes: Vec<String>,
+    /// Which btrfs checksums the NAS reads when it mounts the volumes to check a version (see
+    /// `checksums.rs`).
+    pub nas_checksums: NasChecksums,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NasChecksums {
+    /// Found out with a test version.
+    #[default]
+    Auto,
+    /// Only crc32c: btrfs volumes with another checksum are never given to the NAS to mount.
+    Crc32c,
+    /// Every checksum (Linux 5.5 or later): always given to it.
+    All,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -138,6 +153,11 @@ mod tests {
         assert!(!toml::from_str::<Config>(&edited).unwrap().schedule.on_boot);
         let edited = shipped.replace("# on_boot_delay = 30", "on_boot_delay = 120");
         assert_eq!(toml::from_str::<Config>(&edited).unwrap().schedule.on_boot_delay, 120);
+        assert_eq!(toml::from_str::<Config>(shipped).unwrap().btrfs.nas_checksums, NasChecksums::Auto);
+        let edited = shipped.replace("# nas_checksums = \"auto\"", "nas_checksums = \"crc32c\"");
+        assert_eq!(toml::from_str::<Config>(&edited).unwrap().btrfs.nas_checksums, NasChecksums::Crc32c);
+        let edited = shipped.replace("# nas_checksums = \"auto\"", "nas_checksums = \"crc\"");
+        assert!(toml::from_str::<Config>(&edited).is_err());
         // Without the section line, the error says where it belongs.
         let e = toml::from_str::<Config>("on_boot = false").unwrap_err().to_string();
         assert!(misplaced(&e).contains("[schedule]"), "{e}");

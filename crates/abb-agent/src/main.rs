@@ -2,6 +2,7 @@
 //! of btrfs volumes.
 
 mod backup;
+mod checksums;
 mod config;
 mod control;
 mod disk;
@@ -395,6 +396,9 @@ fn status(watch: bool) {
     };
     println!("{}", st.row("Server", &format!("{}:{}{sep}user {}{nas}", sess.state.server, sess.state.port, sess.state.username)));
     println!("{}", st.row("Device", &sess.state.device_uuid));
+    if let Some(line) = checksums::status_line(&sess.state.ds_id) {
+        println!("{}", st.row("Checksums", &line));
+    }
     if let Err(e) = sess.auth_by_token(false) {
         match version::refusal(&e) {
             Some(why) => {
@@ -827,6 +831,11 @@ fn fetch_result(sess: &Session) {
     }
     if status != last.server_status {
         eprintln!("result {} on the server: {status}", last.result_id);
+        if checksums::verdict(&status) == checksums::Verdict::Failed
+            && let Some(note) = checksums::failure_note(last.result_id)
+        {
+            eprintln!("{note}");
+        }
     }
     last.server_status = status.clone();
     if stale {
