@@ -27,7 +27,7 @@ no kernel module and no Synology binaries.
 | **ext4** | ✅ | ✅ | mounted read-write too, the root filesystem included: frozen for an instant to capture the metadata |
 | **ext3**, **ext2** | ✅ | ✅ | as ext4 |
 | vfat (EFI system partition), BIOS boot | ✅ | ✅ | copied as they are; a mounted ESP that changes while read makes the backup partial |
-| XFS, LVM, LUKS, md-raid, multi-device btrfs | ❌ | | left out, the backup is reported as partial |
+| XFS, LVM, LUKS, md-raid, multi-device btrfs | ❌ | | left out, the backup is reported as partial; except for multi-device btrfs, they can be [copied raw](#partitions-copied-raw) |
 
 Disks must use GPT partition tables.
 
@@ -306,6 +306,66 @@ starts and ends (e.g. to ping a monitoring service). Disks can be named by stabl
 (`/dev/disk/by-id/…`) or as `system`, and each disk keeps its image on the server even if the
 kernel names it differently later.
 
+## Partitions copied raw
+
+A partition the agent does not read (LUKS, LVM, XFS, another filesystem in use…) can be copied byte
+for byte, like `dd`, instead of being left out. Nothing is copied this way unless `[raw]` in
+`/etc/abb-agent.toml` lists the partition. Set the task's source type to *Entire device*: another
+one leaves such a partition out, and the backup is partial.
+
+```toml
+[raw]
+in_use = ["/dev/disk/by-partuuid/0b1c2d3e-…"]
+```
+
+The partition is one more part of the disk's image, and a restore writes it back as it was. A LUKS
+partition stays encrypted: the agent needs no key, the NAS gets only ciphertext, and the restored
+partition opens with the same passphrase.
+
+> **A copy of a partition in use is not a point in time, and the agent cannot verify it.** The
+> partition is read over minutes while the system writes to it, so the image can mix data of
+> different moments: files written during the copy can be damaged, and in the worst case so can the
+> filesystem. The backup is reported as complete all the same; only the log says
+> `copied raw while in use: not a point in time`. Making the copy usable is up to you:
+>
+> - back up when the machine is idle, and call `sync` in `on_start`;
+> - stop databases, virtual machines and whatever else writes a lot in `on_start`, and start them
+>   again in `on_finish` (the console's post script runs before the partition is read);
+> - or give the agent a snapshot to read (below), which avoids the problem;
+> - and restore to a spare disk now and then, to check that it opens and its files are intact.
+>
+> In a test with btrfs on LUKS (3 GiB, copied in one to two minutes), 4 copies out of 4 were clean
+> with about 1 MiB written meanwhile. With more than 500 MiB written, 11 out of 11 had damaged
+> files, all among those being written in the 3 that were examined. A volume spread over several
+> partitions (RAID, LVM, btrfs) is more exposed: each partition is read at a different time.
+
+**From a snapshot.** If something else can make a point-in-time copy of the partition, for example
+a device-mapper snapshot, the agent reads that device instead:
+
+```toml
+[hooks]
+on_start = "/usr/local/sbin/make-snapshot"
+on_finish = "/usr/local/sbin/remove-snapshot"
+
+[raw]
+snapshots = { "/dev/disk/by-partuuid/0b1c2d3e-…" = "/dev/mapper/snapshot" }
+```
+
+The device must hold the whole partition; for LUKS it may leave out the header, which is then read
+from the partition (not while `cryptsetup reencrypt` runs). The backup fails if `on_start` fails, or
+if the device is missing, looks more than 30 minutes old, is not built on the partition, has another
+size, does not show the partition's data, or runs out of room. The agent cannot tell a snapshot from
+a plain mapping of the partition, and udev can make an old device look new: have `on_start` fail
+when it cannot make a new one.
+
+What it costs, either way:
+
+- Every backup reads the whole partition. An incremental sends the MiBs that changed.
+- Encrypted data does not compress. A LUKS header is kept as it was: an old version opens with the
+  passphrases of its time, also those removed since.
+- With `freeze_mounted`, ext volumes stay frozen while an incremental reads the partition too.
+- The files inside cannot be browsed or restored from the ABB portal.
+
 ## Restore
 
 The server stores one image per disk. Files can be browsed and restored from the ABB portal.
@@ -418,7 +478,8 @@ Things that do not work yet, or have not been tested:
   distributions (Debian, Ubuntu, openSUSE…) and other ABB versions should work but have not been
   verified.
 - **Backup:** XFS, LVM, LUKS, md-raid and multi-device btrfs are left out of the image (the backup
-  is reported as partial). So is any other filesystem the agent does not read (NTFS, f2fs, exFAT…)
+  is reported as partial), unless they are [copied raw](#partitions-copied-raw). So is any other
+  filesystem the agent does not read (NTFS, f2fs, exFAT…)
   while it is mounted read-write or held by the kernel; unmounted, it is copied as it is. MBR disks
   are not supported. btrfs quota groups are not updated for excluded subvolumes.
 - **btrfs checksums:** blake2b (`mkfs.btrfs --csum blake2`) is not supported: the backup fails

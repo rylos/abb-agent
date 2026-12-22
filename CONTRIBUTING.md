@@ -32,6 +32,8 @@ argument:
   again with the other files intact.
 - `tests/coherence.sh <dir>` writes an image of a btrfs under write load and checks it with
   `btrfs check`, scrub and file hashes.
+- `tests/raw.sh <dir>` copies a LUKS partition raw, while in use and from a device-mapper snapshot,
+  opens the images, and checks that devices that are not a snapshot of it are refused.
 
 `bench.sh`, `exclude.sh` and `coherence.sh` create their btrfs with the default checksum, crc32c;
 `sudo BTRFS_CSUM=sha256 tests/bench.sh <dir>` (or `xxhash`) passes another type to

@@ -3,6 +3,7 @@
 
 use crate::disk::{self, Disk, Fs, Partition};
 use crate::host::now;
+use crate::raw;
 use crate::session::{RunningTask, Session, get_int};
 use crate::control;
 use crate::scripts::{self, Hook};
@@ -174,7 +175,7 @@ fn plan(d: &Disk, volumes: &mut Vec<Partition>, sel: &Selection) -> Vec<Interval
 /// Why a partition that would be copied cannot be read consistently, if it cannot: an unknown
 /// filesystem someone may be writing to, or an ext held by the kernel but not mounted here (it
 /// cannot be frozen).
-fn unreadable(p: &Partition) -> Option<&'static str> {
+pub fn unreadable(p: &Partition) -> Option<&'static str> {
     match p.fs {
         Fs::None if p.in_use() => Some("unknown filesystem in use (mounted read-write, or held by the kernel)"),
         Fs::Ext(_) if p.mount_path.is_empty() && p.busy => Some("in use but not mounted here: it cannot be frozen"),
@@ -376,6 +377,7 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
             "need_upload": true,
         }));
     }
+    raw::withhold(&mut mount_map, disks);
     json!({
         "agent_version": abb_proto::transport::agent_build(),
         "device_spec": {
@@ -672,6 +674,7 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
     let mut volume_parts = Vec::new();
     let mut missed = false;
     let mut skipped = Vec::new();
+    let mut scanned = Vec::new();
     for n in names {
         let d = match disk::scan(&n) {
             Ok(d) => d,
@@ -687,7 +690,9 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
             Err(e) => return Err(Error::Protocol(format!("{n}: {e}"))),
         };
         let mut parts = Vec::new();
-        let iv = plan(&d, &mut parts, sel);
+        let mut iv = plan(&d, &mut parts, sel);
+        missed |= raw::apply(&mut iv);
+        scanned.push(d.clone());
         for p in unsupported(&d, &iv) {
             let why = unreadable(p).map_or_else(|| format!("{} not supported", p.fs.name()), str::to_string);
             eprintln!("{}: left out ({why}): partial backup", alias(p));
@@ -718,6 +723,10 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
                 missed = true;
             }
         }
+    }
+    for e in raw::missing(&scanned) {
+        eprintln!("{e}: listed in [raw]: no such partition on the disks to back up");
+        missed = true;
     }
     if disks.is_empty() {
         return Err(Error::Protocol("nothing to back up".into()));
@@ -985,9 +994,13 @@ fn run_inner(
     let sess = job.sess;
     job.log(c, LOG_DEVICE_INFO, None);
     scripts::run(job, c, &task.scripts, Hook::Pre, version_id)?;
+    // Before the volumes are prepared, which can take long: the snapshots of `[raw]` are new now.
+    let devs = raw::open(disks);
     let t = Instant::now();
     let volumes = {
         let c = &mut *c;
+        // Nothing to prepare if the disks cannot be read.
+        let volume_parts = if devs.is_ok() { volume_parts } else { &[] };
         prepare_volumes(volume_parts, &job.run_name, |p, done| {
             if !done {
                 crate::ui::busy(&format!("{}: snapshot and changed blocks", alias(p)));
@@ -1002,6 +1015,7 @@ fn run_inner(
     }
     // The post script runs right after the snapshots, whether they succeeded or not.
     let post = scripts::run(job, c, &task.scripts, Hook::Post, version_id);
+    let devs = devs?;
     let mut volumes = volumes?;
     if let Err(e) = post {
         volumes.into_iter().for_each(Vol::cleanup);
@@ -1045,7 +1059,7 @@ fn run_inner(
             }
         }
         if prev.is_some() {
-            stream::settle_raw(&mut plans, disks, raws)?;
+            stream::settle_raw(&mut plans, &devs, raws)?;
         }
         let transfer: Vec<u64> = plans
             .iter()
@@ -1070,7 +1084,7 @@ fn run_inner(
         )?;
         job.log(c, LOG_UPLOAD_SPEC_DONE, None);
 
-        stream::upload(job, c, disks, &plans, &volumes, prev, snapshot_time, (task.compression, task.encryption), raws)?;
+        stream::upload(job, c, disks, &devs, &plans, &volumes, prev, snapshot_time, (task.compression, task.encryption), raws)?;
         let mut consistent = true;
         for ((d, p), h) in live.iter().zip(before) {
             if partition_digest(d, p)? != h {
@@ -1118,19 +1132,24 @@ pub fn bench(names: Vec<String>, limit: Option<u64>, image: Option<&str>) -> Res
     let mut volume_parts = Vec::new();
     for n in names {
         let d = disk::scan(&n)?;
-        let iv = plan(&d, &mut volume_parts, &Selection::WholeDevice);
+        let mut iv = plan(&d, &mut volume_parts, &Selection::WholeDevice);
+        raw::apply(&mut iv);
         disks.push((d, iv));
+    }
+    for e in raw::missing(&disks.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>()) {
+        eprintln!("{e}: listed in [raw]: not on these disks");
     }
     for (d, iv) in &disks {
         for p in unsupported(d, iv) {
             eprintln!("{}: excluded ({})", alias(p), p.fs.name());
         }
     }
+    let devs = raw::open(&disks)?;
     let t = Instant::now();
     let volumes = prepare_volumes(&volume_parts, &format!("abb-bench-{}", now()), |_, _| {})?;
     eprintln!("preparation and digests: {:.1}s ({} workers)", t.elapsed().as_secs_f64(), stream::workers());
     let t = Instant::now();
-    let result = stream::bench(&disks, &volumes, limit, image);
+    let result = stream::bench(&disks, &devs, &volumes, limit, image);
     volumes.into_iter().for_each(Vol::cleanup);
     let (raw, packed) = result?;
     let s = t.elapsed().as_secs_f64();

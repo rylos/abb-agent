@@ -3,11 +3,11 @@
 
 use crate::backup::{Interval, Job, LOG_VOLUME_DONE, LOG_VOLUME_START, Source, alias};
 use crate::disk::Disk;
+use crate::raw::Reader;
 use crate::volume::Vol;
 use abb_proto::transport::{Error, Result};
 use abb_proto::{Connection, Value, request};
 use btrfs_image::cbt::{self, Digests};
-use btrfs_image::device::Device;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -93,17 +93,16 @@ impl RawTables {
 /// Before an incremental: reads and digests the areas outside the volumes, and turns the
 /// pieces unchanged since the previous backup into "used, unchanged" ones, so that the total
 /// announced to the server (the console's progress bar) counts only what is sent.
-pub fn settle_raw(plans: &mut [Vec<Piece>], disks: &[(Disk, Vec<Interval>)], raws: &RawTables) -> Result<()> {
+pub fn settle_raw(plans: &mut [Vec<Piece>], devs: &[Reader], raws: &RawTables) -> Result<()> {
     for (n, plan) in plans.iter_mut().enumerate() {
         if raws.prev[n].is_empty() {
             continue;
         }
-        let dev = Device::open(&disks[n].0.device())?;
         let mut buf = Vec::new();
         for p in plan.iter_mut() {
             let Piece::Data { start, end, check: Some(Check::Raw), .. } = *p else { continue };
             buf.resize((end - start) as usize, 0);
-            dev.read_exact_at(&mut buf, start)?;
+            devs[n].read_exact_at(&mut buf, start)?;
             let h = xxhash_rust::xxh3::xxh3_64(&buf).max(1);
             if raws.prev[n].get(&start) == Some(&h) {
                 raws.cur.lock().unwrap()[n].insert(start, h);
@@ -334,7 +333,7 @@ fn merge_changed(pieces: Vec<Piece>) -> Vec<Piece> {
 
 /// Disk bytes in `[start, end)` as they go into the image: read from the device, reassembled
 /// and verified for volumes, zeroed for excluded areas.
-fn build(dev: &Device, intervals: &[Interval], volumes: &[Vol], start: u64, end: u64) -> Result<Vec<u8>> {
+fn build(dev: &Reader, intervals: &[Interval], volumes: &[Vol], start: u64, end: u64) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; (end - start) as usize];
     dev.read_exact_at(&mut buf, start)?;
     for i in intervals.iter().filter(|i| i.start < end && i.end > start) {
@@ -458,7 +457,7 @@ fn data_jobs(plans: &[Vec<Piece>]) -> Vec<DataJob> {
 }
 
 fn produce(
-    devs: &[Device],
+    devs: &[Reader],
     disks: &[(Disk, Vec<Interval>)],
     volumes: &[Vol],
     prev: Option<&[Option<Digests>]>,
@@ -499,16 +498,13 @@ pub(crate) fn last_reads(disks: &[(Disk, Vec<Interval>)], jobs: &[DataJob], nvol
     last
 }
 
-fn open_devices(disks: &[(Disk, Vec<Interval>)]) -> Result<Vec<Device>> {
-    Ok(disks.iter().map(|(d, _)| Device::open(&d.device())).collect::<std::io::Result<_>>()?)
-}
-
 /// Sends the plan's block stream.
 #[allow(clippy::too_many_arguments)]
 pub fn upload(
     job: &Job,
     logc: &mut Connection,
     disks: &[(Disk, Vec<Interval>)],
+    devs: &[Reader],
     plans: &[Vec<Piece>],
     volumes: &[Vol],
     prev: Option<&[Option<Digests>]>,
@@ -517,7 +513,6 @@ pub fn upload(
     raws: &RawTables,
 ) -> Result<()> {
     let sess = job.sess;
-    let devs = open_devices(disks)?;
     let jobs = data_jobs(plans);
     let mut up = if encrypt { sess.connect()? } else { sess.connect_plain()? };
     let open = up.call(&request(
@@ -543,7 +538,7 @@ pub fn upload(
     };
     parallel_ordered(
         jobs.len(),
-        |i| produce(&devs, disks, volumes, prev, raws, compress, jobs[i]),
+        |i| produce(devs, disks, volumes, prev, raws, compress, jobs[i]),
         |next| send_stream(job, logc, &mut up, disks, plans, snapshot_time, compress, next, &read),
     )
 }
@@ -552,9 +547,8 @@ pub fn upload(
 /// compressed. Returns (bytes read, compressed bytes).
 /// With `image`, the data of each disk is also written to `<image>.<disk>.img` (sparse), as the
 /// server would store it.
-pub fn bench(disks: &[(Disk, Vec<Interval>)], volumes: &[Vol], limit: Option<u64>, image: Option<&str>) -> Result<(u64, u64)> {
+pub fn bench(disks: &[(Disk, Vec<Interval>)], devs: &[Reader], volumes: &[Vol], limit: Option<u64>, image: Option<&str>) -> Result<(u64, u64)> {
     let plans: Vec<Vec<Piece>> = disks.iter().map(|(d, iv)| plan_full(d, iv, volumes)).collect();
-    let devs = open_devices(disks)?;
     let mut jobs = data_jobs(&plans);
     if let Some(limit) = limit {
         let mut total = 0;
@@ -579,7 +573,7 @@ pub fn bench(disks: &[(Disk, Vec<Interval>)], volumes: &[Vol], limit: Option<u64
     let t = Instant::now();
     parallel_ordered(
         jobs.len(),
-        |i| produce(&devs, disks, volumes, None, &raws, true, jobs[i]),
+        |i| produce(devs, disks, volumes, None, &raws, true, jobs[i]),
         |next| {
             let (mut raw, mut packed) = (0u64, 0u64);
             for k in 0..jobs.len() {

@@ -3,6 +3,7 @@
 
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Longest a hook may run before it is killed.
@@ -18,10 +19,20 @@ fn exit_code(status: &str) -> u8 {
     }
 }
 
-fn run(name: &str, cmd: &str, env: &[(&str, String)]) {
-    if let Err(e) = exec(cmd, env, TIMEOUT) {
+fn run(name: &str, cmd: &str, env: &[(&str, String)]) -> bool {
+    let r = exec(cmd, env, TIMEOUT);
+    if let Err(e) = &r {
         eprintln!("{name}: {e}");
     }
+    r.is_ok()
+}
+
+static START_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The last [`on_start`] command failed: what it should have made (a snapshot) may be left over
+/// from an earlier run.
+pub fn start_failed() -> bool {
+    START_FAILED.load(Ordering::SeqCst)
 }
 
 /// Runs `cmd` with /bin/sh; Ok if it exits with 0 within `timeout` (an empty command is Ok).
@@ -64,7 +75,8 @@ pub fn allowed() -> bool {
 }
 
 pub fn on_start() {
-    run("on_start", &crate::config::get().hooks.on_start, &[]);
+    let ok = run("on_start", &crate::config::get().hooks.on_start, &[]);
+    START_FAILED.store(!ok, Ordering::SeqCst);
 }
 
 /// `status`: "complete", "partial", "error" or "cancel".
