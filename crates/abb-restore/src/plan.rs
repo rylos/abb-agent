@@ -297,6 +297,7 @@ pub(crate) mod tests {
             fs: "ext4".into(),
             attribute,
             excluded: false,
+            system_drive: false,
         }
     }
 

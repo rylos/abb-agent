@@ -366,6 +366,21 @@ What it costs, either way:
 - With `freeze_mounted`, ext volumes stay frozen while an incremental reads the partition too.
 - The files inside cannot be browsed or restored from the ABB portal.
 
+If `/` or `/boot` is inside such partitions, the version is reported as bootable when all of them are
+copied, and can be restored:
+
+- with `abb-restore`, in any mode: *System volumes* includes them;
+- with Synology's recovery media, by *Entire device restore*, or one by one with *Manually restore
+  specified volumes*: untick *Boot from the restored system volume*, which would rebuild the EFI
+  partition from files that are inside LUKS or LVM. For the same reason *System volume restore*
+  restores the partition but ends with an error. The manual mode gives the partition a new
+  PARTUUID: correct it in `[raw]` afterwards.
+
+Tested on a NAS (DSM 7.4, Active Backup 3.2.3): an `in_use` copy of a system inside LUKS, restored by
+*Entire device restore* with Synology's recovery media, boots. The other ways to restore have been
+tested only against a test server that imitates Active Backup, with Debian on btrfs inside LUKS2 and
+recovery media 3.2.4; copies from a snapshot, only in a virtual machine and without a server.
+
 ## Restore
 
 The server stores one image per disk. Files can be browsed and restored from the ABB portal.

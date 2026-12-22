@@ -358,7 +358,7 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
                     "file_system": p.map(|p| p.fs.name().to_string()).unwrap_or_default(),
                     "is_primary_partition": false,
                     "is_system": p.is_some(),
-                    "is_system_drive": p.is_some_and(|p| p.mount_path == "/"),
+                    "is_system_drive": p.is_some_and(raw::holds_system),
                     "mount_path": p.map(|p| p.mount_path.clone()).unwrap_or_default(),
                     "path": path,
                     "snapshot_id": snapshot_id,
@@ -739,6 +739,7 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
     if disks.is_empty() {
         return Err(Error::Protocol("nothing to back up".into()));
     }
+    raw::mark_system(&mut disks);
     let mut only: Vec<Disk> = disks.iter().map(|(d, _)| d.clone()).collect();
     crate::state::image_names(&mut only);
     for ((d, _), named) in disks.iter_mut().zip(only) {
@@ -1240,6 +1241,25 @@ mod tests {
         assert!(raw_base(&with(Fs::Luks, Source::Excluded(Skip::Unsupported)), &[], &raws(&[(0, 5)])).is_none());
         assert!(raw_base(&with(Fs::Vfat, Source::Raw), &[], &raws(&[(0, 5)])).is_none());
         assert!(raw_base(&luks, &[part("zzsda2", 2, 2 << 30, Fs::Ext(4), "u")], &raws(&[(0, 5)])).is_none());
+    }
+
+    #[test]
+    fn a_version_whose_root_is_copied_raw_is_bootable() {
+        let esp = Partition { type_guid: disk::GUID_ESP.into(), ..part("zzsda1", 1, 1 << 20, Fs::Vfat, "AB-CD") };
+        let luks = part("zzsda2", 2, 2 << 30, Fs::Luks, "");
+        let bootable = |luks: &Partition, source: Source| {
+            let iv = |p: &Partition, source| Interval { start: p.offset, end: p.offset + p.length, kind: 2, part: Some(p.clone()), source };
+            is_bootable(&[(disk("zzsda", vec![esp.clone(), luks.clone()]), vec![iv(&esp, Source::Raw), iv(luks, source)])])
+        };
+        assert!(!bootable(&luks, Source::Raw));
+        let root = Partition { mounts: vec!["/".into()], ..luks.clone() };
+        assert!(bootable(&root, Source::Raw));
+        assert!(!bootable(&root, Source::Excluded(Skip::Unsupported)));
+        // /boot in another partition of the kind, which is left out.
+        let boot = Partition { mounts: vec!["/boot".into()], ..part("zzsda3", 3, 3 << 30, Fs::Luks, "") };
+        let iv = |p: &Partition, source| Interval { start: p.offset, end: p.offset + p.length, kind: 2, part: Some(p.clone()), source };
+        let with = |source| is_bootable(&[(disk("zzsda", vec![root.clone(), boot.clone()]), vec![iv(&root, Source::Raw), iv(&boot, source)])]);
+        assert!(with(Source::Raw) && !with(Source::Excluded(Skip::Unsupported)));
     }
 
     #[test]

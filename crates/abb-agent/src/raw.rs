@@ -12,7 +12,7 @@
 
 use crate::backup::{Interval, Skip, Source, unreadable};
 use crate::config::{self, Raw};
-use crate::disk::{Disk, Fs, Partition};
+use crate::disk::{self, Disk, Fs, Partition};
 use abb_proto::transport::{Error, Result};
 use btrfs_image::device::Device;
 use std::io::{Seek, SeekFrom};
@@ -289,12 +289,71 @@ fn partitions_below(sys: &Path, name: &str, out: &mut Vec<String>, depth: u8) {
     }
 }
 
+/// The devices of the btrfs that `name` belongs to, or `name` alone. `sys` is /sys/fs/btrfs.
+fn with_btrfs_siblings(sys: &Path, name: &str) -> Vec<String> {
+    for fs in std::fs::read_dir(sys).into_iter().flatten().filter_map(|e| e.ok()) {
+        let Ok(dir) = std::fs::read_dir(fs.path().join("devices")) else { continue };
+        let devices: Vec<String> = dir.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        if devices.iter().any(|d| d == name) {
+            return devices;
+        }
+    }
+    vec![name.to_string()]
+}
+
+/// Partitions that hold the filesystem of mount `m`.
+fn partitions_of(m: &disk::Mount) -> Vec<String> {
+    let mut out = Vec::new();
+    // By device number, or by source for btrfs, as `disk::system_disk`.
+    let dev = std::fs::canonicalize(Path::new("/sys/dev/block").join(&m.dev)).ok();
+    let Some(dev) = dev.or_else(|| std::fs::canonicalize(&m.source).ok().filter(|p| p.starts_with("/dev"))) else { return out };
+    let name = dev.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    for n in with_btrfs_siblings(Path::new("/sys/fs/btrfs"), &name) {
+        partitions_below(Path::new(SYS_BLOCK), &n, &mut out, 0);
+    }
+    out
+}
+
+/// The system is on this partition: `/`, or what [`mark_system`] noted.
+pub fn holds_system(p: &Partition) -> bool {
+    p.mounts.iter().any(|m| m == "/") || (p.mount_path.is_empty() && !p.mounts.is_empty())
+}
+
 /// Takes the partitions copied raw because of `[raw]` out of the spec's mount map (by mount
 /// path): the server fails a version with a volume it cannot mount, and it may not be able to
 /// mount what the agent does not read or was copied while in use.
 pub fn withhold(mount_map: &mut serde_json::Map<String, serde_json::Value>, disks: &[(Disk, Vec<Interval>)]) {
     for p in disks.iter().flat_map(|(_, iv)| iv).filter(|i| requested(i)).filter_map(|i| i.part.as_ref()) {
         mount_map.remove(&p.mount_path);
+    }
+}
+
+/// A partition that holds `/` or `/boot` through other devices (LUKS, LVM) has no mount point of
+/// its own: notes them among its mounts, so that a version is described as bootable if, and only
+/// if, all of the system is in it. Its main mount path stays empty.
+pub fn mark_system(disks: &mut [(Disk, Vec<Interval>)]) {
+    if !disks.iter().any(|(_, iv)| iv.iter().any(requested)) {
+        return;
+    }
+    for m in disk::mounts().unwrap_or_default() {
+        if m.target == "/" || m.target == "/boot" || m.target.starts_with("/boot/") || m.target == "/efi" {
+            mark(disks, &m.target, &partitions_of(&m));
+        }
+    }
+}
+
+/// [`mark_system`] for the mount at `target`, on the partitions `on`. Nothing is noted if some
+/// are not on these disks: the system is not whole.
+fn mark(disks: &mut [(Disk, Vec<Interval>)], target: &str, on: &[String]) {
+    if !on.iter().all(|n| disks.iter().any(|(d, _)| d.partitions.iter().any(|p| p.name == *n))) {
+        return;
+    }
+    for (d, iv) in disks {
+        for p in d.partitions.iter_mut().chain(iv.iter_mut().filter_map(|i| i.part.as_mut())).filter(|p| on.contains(&p.name)) {
+            if !p.mounts.iter().any(|m| m == target) {
+                p.mounts.push(target.into());
+            }
+        }
     }
 }
 
@@ -470,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn devices_are_followed_down_to_their_partitions() {
+    fn root_is_followed_down_to_its_partitions() {
         // A volume (dm-2) on two opened LUKS partitions.
         let sys = dir("sys");
         for d in ["dm-2/slaves/dm-0", "dm-2/slaves/dm-1", "dm-0/slaves/zzsda2", "dm-1/slaves/zzsdb1", "zzsda2/partition", "zzsdb1/partition", "zzsdc/slaves"] {
@@ -485,7 +544,42 @@ mod tests {
         assert_eq!(below("dm-2"), ["zzsda2", "zzsdb1"]);
         assert_eq!((below("dm-0"), below("zzsda2")), (vec!["zzsda2".to_string()], vec!["zzsda2".to_string()]));
         assert!(below("zzsdc").is_empty() && below("overlay").is_empty());
+        // A btrfs on both opened partitions shows only one of them as the source of its mount.
+        for d in ["u1/devices/dm-0", "u1/devices/dm-1", "u2/devices/zzsdc", "features"] {
+            std::fs::create_dir_all(sys.join("btrfs").join(d)).unwrap();
+        }
+        let mut siblings = with_btrfs_siblings(&sys.join("btrfs"), "dm-1");
+        siblings.sort();
+        assert_eq!(siblings, ["dm-0", "dm-1"]);
+        assert_eq!(with_btrfs_siblings(&sys.join("btrfs"), "dm-7"), ["dm-7"]);
         std::fs::remove_dir_all(&sys).unwrap();
+    }
+
+    #[test]
+    fn system_mounts_are_noted_on_the_partitions_below() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mounted = Partition { mount_path: "/boot/efi".into(), mounts: vec!["/boot/efi".into()], ..part("zzsda1", 1, Fs::Vfat, false) };
+        let luks = |name: &str, n| (part(name, n, Fs::Luks, true), Source::Raw);
+        let all = || vec![disk("zzsda", vec![(mounted.clone(), Source::Raw), luks("zzsda2", 2), luks("zzsda3", 3)]), disk("zzsdb", vec![luks("zzsdb1", 1)])];
+        let noted = |disks: &[(Disk, Vec<Interval>)]| {
+            let of = |p: &Partition| (p.name.clone(), p.mounts.join(" "), holds_system(p));
+            let layout: Vec<_> = disks.iter().flat_map(|(d, _)| &d.partitions).map(of).collect();
+            assert_eq!(layout, disks.iter().flat_map(|(_, iv)| iv).filter_map(|i| i.part.as_ref()).map(of).collect::<Vec<_>>());
+            assert!(disks.iter().flat_map(|(d, _)| &d.partitions).skip(1).all(|p| p.mount_path.is_empty()));
+            layout.into_iter().filter(|(_, m, _)| !m.is_empty()).map(|(n, m, s)| format!("{n}:{m}:{s}")).collect::<Vec<_>>()
+        };
+        // The ESP is mounted itself: as before, it does not count as the system's partition.
+        let mut d = all();
+        mark(&mut d, "/", &names(&["zzsda2", "zzsdb1"]));
+        mark(&mut d, "/boot", &names(&["zzsda3"]));
+        mark(&mut d, "/", &names(&["zzsda2"]));
+        mark(&mut d, "/boot/efi", &names(&["zzsda1"]));
+        assert_eq!(noted(&d), ["zzsda1:/boot/efi:false", "zzsda2:/:true", "zzsda3:/boot:true", "zzsdb1:/:true"]);
+        // Half of it on a disk that is not backed up; nothing found.
+        let mut d = all();
+        mark(&mut d, "/", &names(&["zzsda2", "zzsdc1"]));
+        mark(&mut d, "/", &[]);
+        assert_eq!(noted(&d), ["zzsda1:/boot/efi:false"]);
     }
 
     #[test]

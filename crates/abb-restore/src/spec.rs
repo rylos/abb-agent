@@ -45,6 +45,8 @@ pub struct Partition {
     pub attribute: u64,
     /// Not backed up (unsupported or excluded): restored empty.
     pub excluded: bool,
+    /// The system is on it, also through LUKS or LVM: it has no mount path of its own then.
+    pub system_drive: bool,
 }
 
 impl Partition {
@@ -60,6 +62,7 @@ impl Partition {
     pub fn is_system(&self) -> bool {
         self.is_esp()
             || self.is_bios_boot()
+            || self.system_drive
             || matches!(self.mount_path.as_str(), "/" | "/boot" | "/boot/efi" | "/efi")
     }
 }
@@ -138,6 +141,11 @@ fn disks(doc: &Json, objects: &[(String, u64, u64)]) -> Option<Vec<Disk>> {
     for (n, img) in images.iter().enumerate() {
         let name = text(&img["image_name"]);
         let (path, object_id, size) = objects.iter().find(|(p, _, _)| p.rsplit('/').next() == Some(&name))?.clone();
+        let disk_image = doc["disk_images"].as_array().and_then(|a| a.iter().find(|d| text(&d["image_name"]) == name));
+        let system_drive = |offset: u64| {
+            let intervals = disk_image.and_then(|d| d["intervals"].as_array());
+            intervals.is_some_and(|a| a.iter().any(|i| i["is_system_drive"].as_bool() == Some(true) && num(&i["disk_start"]) == offset))
+        };
         let parts = layout.get(&n.to_string()).and_then(Json::as_array).cloned().unwrap_or_default();
         let mut partitions: Vec<Partition> = parts
             .iter()
@@ -166,6 +174,7 @@ fn disks(doc: &Json, objects: &[(String, u64, u64)]) -> Option<Vec<Disk>> {
                     fs: text(&p["file_system"]),
                     attribute,
                     excluded: p["is_excluded"].as_bool().unwrap_or(false),
+                    system_drive: system_drive(num(&p["offset"])),
                 }
             })
             // An empty (or impossible) partition holds nothing to restore, and no partition table
@@ -180,9 +189,7 @@ fn disks(doc: &Json, objects: &[(String, u64, u64)]) -> Option<Vec<Disk>> {
             object_id,
             size: size.max(num(&img["length"])),
             sector_size,
-            gpt: doc["disk_images"]
-                .as_array()
-                .and_then(|a| a.iter().find(|d| text(&d["image_name"]) == name))
+            gpt: disk_image
                 .is_none_or(|d| !text(&d["disk_layout"]).eq_ignore_ascii_case("mbr")),
             partitions,
         });
@@ -209,5 +216,34 @@ mod tests {
         });
         let disks = disks(&doc, &[("v/sda.img".into(), 1, 1 << 30)]).unwrap();
         assert_eq!(disks[0].partitions.iter().map(|p| p.number).collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
+    fn a_system_inside_luks_is_a_system_volume() {
+        let interval = |start: u64, root: bool| serde_json::json!({"disk_start": start.to_string(), "is_system_drive": root});
+        let doc = |root: bool| {
+            serde_json::json!({
+                "device_spec": {
+                    "images": [{"image_name": "sda.img", "length": 1 << 30}],
+                    "disk_layout": {"0": [
+                        {"partition_number": 1, "offset": "1048576", "length": "1048576", "attribute": 9},
+                        {"partition_number": 2, "offset": "2097152", "length": "1048576", "attribute": 1, "file_system": "crypto_LUKS", "mount_path": ""},
+                        {"partition_number": 3, "offset": "3145728", "length": "1048576", "attribute": 1, "file_system": "crypto_LUKS", "mount_path": ""},
+                    ]},
+                },
+                "disk_images": [
+                    {"image_name": "sdb.img", "intervals": [interval(3145728, true)]},
+                    {"image_name": "sda.img", "intervals": [interval(0, false), interval(1048576, false), interval(2097152, root), interval(3145728, false)]},
+                ],
+            })
+        };
+        let system = |root: bool| -> Vec<u64> {
+            let disks = disks(&doc(root), &[("v/sda.img".into(), 1, 1 << 30)]).unwrap();
+            assert!(disks[0].gpt);
+            disks[0].partitions.iter().filter(|p| p.is_system()).map(|p| p.number).collect()
+        };
+        assert_eq!(system(true), [1, 2]);
+        // Not in the image as such, or a version made before: only the EFI system partition.
+        assert_eq!(system(false), [1]);
     }
 }
