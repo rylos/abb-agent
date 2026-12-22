@@ -590,6 +590,14 @@ fn previous_digests(volume_parts: &[Partition], tables: &mut [Table], base_versi
     out.iter().any(Option::is_some).then_some(out)
 }
 
+/// The base of a backup with no volumes but a partition copied raw by `[raw]`: the digests of its
+/// pieces in the previous version are enough for an incremental. Any other backup without
+/// volumes is a full one.
+fn raw_base(disks: &[(Disk, Vec<Interval>)], volume_parts: &[Partition], raws: &stream::RawTables) -> Option<Vec<Option<Digests>>> {
+    let known = disks.iter().zip(&raws.prev).any(|((_, iv), prev)| !prev.is_empty() && iv.iter().any(raw::requested));
+    (volume_parts.is_empty() && known).then(Vec::new)
+}
+
 /// Who started the backup.
 pub enum Trigger {
     /// The server queued a running task (e.g. "Back up now" from the console).
@@ -826,8 +834,8 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
     )?;
     let base_version_id = get_int(&base, "base_version_id")?;
     let mut tables = tables(&sess.state.ds_id, &task.uuid, &disks, &volume_parts);
-    let prev = previous_digests(&volume_parts, &mut tables, base_version_id);
     let raws = stream::RawTables::load(&disks, base_version_id, &format!("{}/{}", sess.state.ds_id, task.uuid));
+    let prev = previous_digests(&volume_parts, &mut tables, base_version_id).or_else(|| raw_base(&disks, &volume_parts, &raws));
     let is_cbt = prev.is_some() as u64;
     let (rt, upd) = match trigger {
         Trigger::Server(rt) => {
@@ -1059,7 +1067,10 @@ fn run_inner(
             }
         }
         if prev.is_some() {
-            stream::settle_raw(&mut plans, &devs, raws)?;
+            if disks.iter().any(|(_, iv)| iv.iter().any(raw::requested)) {
+                crate::ui::busy("reading the partitions copied raw, to find what changed");
+            }
+            stream::settle_raw(&mut plans, &devs, raws, control::should_stop)?;
         }
         let transfer: Vec<u64> = plans
             .iter()
@@ -1206,6 +1217,29 @@ mod tests {
         ntfs.read_only = true;
         let d = disk("zzsda", vec![esp, ntfs, ext]);
         assert_eq!(sources(&d)[1], Source::Raw);
+    }
+
+    #[test]
+    fn incremental_without_volumes_only_with_a_partition_of_raw() {
+        let raws = |digests: &[(u64, u64)]| {
+            let mut r = stream::RawTables::default();
+            r.prev = vec![digests.iter().copied().collect()];
+            r
+        };
+        let with = |fs: Fs, source: Source| {
+            let p = part("zzsda1", 1, 1 << 20, fs, "");
+            let iv = vec![Interval { start: p.offset, end: p.offset + p.length, kind: 2, part: Some(p.clone()), source }];
+            vec![(disk("zzsda", vec![p]), iv)]
+        };
+        let luks = with(Fs::Luks, Source::Raw);
+        assert!(previous_digests(&[], &mut [], 7).is_none());
+        assert!(raw_base(&luks, &[], &raws(&[(0, 5)])).is_some_and(|b| b.is_empty()));
+        // No digests of the base version, the partition left out, an ESP alone, or a volume
+        // that has no base: a full backup, as without `[raw]`.
+        assert!(raw_base(&luks, &[], &raws(&[])).is_none());
+        assert!(raw_base(&with(Fs::Luks, Source::Excluded(Skip::Unsupported)), &[], &raws(&[(0, 5)])).is_none());
+        assert!(raw_base(&with(Fs::Vfat, Source::Raw), &[], &raws(&[(0, 5)])).is_none());
+        assert!(raw_base(&luks, &[part("zzsda2", 2, 2 << 30, Fs::Ext(4), "u")], &raws(&[(0, 5)])).is_none());
     }
 
     #[test]

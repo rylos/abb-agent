@@ -106,6 +106,13 @@ struct Snapshot {
     path: PathBuf,
 }
 
+#[cfg(test)]
+impl From<Device> for Reader {
+    fn from(disk: Device) -> Reader {
+        Reader { disk, snapshots: Vec::new() }
+    }
+}
+
 impl Reader {
     /// Reads `buf.len()` bytes at `offset` of the disk.
     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {

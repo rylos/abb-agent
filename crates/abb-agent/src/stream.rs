@@ -92,25 +92,42 @@ impl RawTables {
 
 /// Before an incremental: reads and digests the areas outside the volumes, and turns the
 /// pieces unchanged since the previous backup into "used, unchanged" ones, so that the total
-/// announced to the server (the console's progress bar) counts only what is sent.
-pub fn settle_raw(plans: &mut [Vec<Piece>], devs: &[Reader], raws: &RawTables) -> Result<()> {
-    for (n, plan) in plans.iter_mut().enumerate() {
-        if raws.prev[n].is_empty() {
-            continue;
-        }
-        let mut buf = Vec::new();
-        for p in plan.iter_mut() {
-            let Piece::Data { start, end, check: Some(Check::Raw), .. } = *p else { continue };
-            buf.resize((end - start) as usize, 0);
+/// announced to the server (the console's progress bar) counts only what is sent. A whole
+/// partition copied raw takes minutes: `stop` ends it early.
+pub fn settle_raw(plans: &mut [Vec<Piece>], devs: &[Reader], raws: &RawTables, stop: impl Fn() -> bool) -> Result<()> {
+    let jobs: Vec<(usize, usize, u64, u64)> = plans
+        .iter()
+        .enumerate()
+        .flat_map(|(n, plan)| {
+            // What the base does not have is read once, when it is sent.
+            plan.iter().enumerate().filter_map(move |(k, p)| match *p {
+                Piece::Data { start, end, check: Some(Check::Raw), .. } if raws.prev[n].contains_key(&start) => Some((n, k, start, end)),
+                _ => None,
+            })
+        })
+        .collect();
+    parallel_ordered(
+        jobs.len(),
+        |i| {
+            let (n, _, start, end) = jobs[i];
+            let mut buf = vec![0u8; (end - start) as usize];
             devs[n].read_exact_at(&mut buf, start)?;
-            let h = xxhash_rust::xxh3::xxh3_64(&buf).max(1);
-            if raws.prev[n].get(&start) == Some(&h) {
-                raws.cur.lock().unwrap()[n].insert(start, h);
-                *p = Piece::Run(Run { start, end, used: true, changed: false, cbt: true });
+            Ok(xxhash_rust::xxh3::xxh3_64(&buf).max(1))
+        },
+        |next| {
+            for &(n, k, start, end) in &jobs {
+                if stop() {
+                    return Err(Error::Protocol("backup cancelled".into()));
+                }
+                let h = next()?;
+                if raws.prev[n].get(&start) == Some(&h) {
+                    raws.cur.lock().unwrap()[n].insert(start, h);
+                    plans[n][k] = Piece::Run(Run { start, end, used: true, changed: false, cbt: true });
+                }
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 /// Message without data (possibly extended over contiguous pieces with the same flags).
@@ -835,6 +852,36 @@ mod tests {
                 Piece::Log(..) => ('l', 0, 0),
             })
             .collect()
+    }
+
+    #[test]
+    fn areas_unchanged_since_the_base_are_settled_before_sending() {
+        let path = std::env::temp_dir().join(format!("abb-settle-{}", std::process::id()));
+        let piece = |n: u64| vec![n as u8 + 1; MIB as usize];
+        std::fs::write(&path, (0..4).flat_map(piece).collect::<Vec<u8>>()).unwrap();
+        let devs = match btrfs_image::device::Device::open(&path) {
+            Ok(d) => [Reader::from(d)],
+            // No O_DIRECT on this filesystem.
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => return std::fs::remove_file(&path).unwrap(),
+            Err(e) => panic!("{e}"),
+        };
+        let digest = |n: u64| xxhash_rust::xxh3::xxh3_64(&piece(n)).max(1);
+        let plan = || vec![(0..4).map(|n| Piece::Data { start: n * MIB, end: (n + 1) * MIB, cbt: false, check: Some(Check::Raw) }).collect::<Vec<_>>()];
+        let raws = |prev: Vec<(u64, u64)>| RawTables { prev: vec![prev.into_iter().collect()], cur: Mutex::new(vec![Default::default()]), owner: String::new() };
+        let to_send = |plans: &[Vec<Piece>]| plans[0].iter().filter_map(|p| if let Piece::Data { start, .. } = p { Some(start / MIB) } else { None }).collect::<Vec<_>>();
+        // Piece 1 changed, piece 3 was not in the base.
+        let (mut plans, base) = (plan(), raws(vec![(0, digest(0)), (MIB, digest(9)), (2 * MIB, digest(2))]));
+        settle_raw(&mut plans, &devs, &base, || false).unwrap();
+        assert_eq!(to_send(&plans), [1, 3]);
+        assert!(plans[0].iter().all(|p| !matches!(p, Piece::Run(r) if !r.used || r.changed)));
+        // The settled ones keep their digests; the others get theirs when they are sent.
+        assert_eq!(base.cur.lock().unwrap()[0], [(0, digest(0)), (2 * MIB, digest(2))].into_iter().collect());
+        // No base: nothing is read. A stop request ends it.
+        let mut plans = plan();
+        settle_raw(&mut plans, &devs, &raws(vec![]), || true).unwrap();
+        assert_eq!(to_send(&plans), [0, 1, 2, 3]);
+        assert!(settle_raw(&mut plans, &devs, &base, || true).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
