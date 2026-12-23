@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+[ "$1" = configure ] || exit 0
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  systemd-tmpfiles --create abb-agent.conf || true
+fi
+if [ -f /var/lib/abb-agent/state.json ]; then
+  # Not restarted here: that would cancel a running backup.
+  echo "abb-agent: restart the service to use the new version: sudo systemctl restart abb-agent"
+else
+  cat <<'MSG'
+abb-agent is installed but does nothing yet. To set it up:
+  1. Pair with the NAS:  sudo abb-agent connect -a <nas> -u <dsm user>
+  2. Edit /etc/abb-agent.toml: every setting is commented out; choose the disks
+     (e.g. disks = ["system"]), schedule, excluded subvolumes and hooks.
+  3. Start the service:  sudo systemctl enable --now abb-agent
+     and, if you exclude subvolumes:  sudo systemctl enable abb-agent-fixup
+MSG
+fi

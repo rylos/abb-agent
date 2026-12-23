@@ -162,7 +162,35 @@ It contains `abb-agent`, `abb-restore` and the systemd units. Nothing runs until
 (see [Usage](#usage)). To build it yourself, use `packaging/arch/abb-agent` (release) or
 `packaging/arch/abb-agent-git` (latest commit) with `makepkg -si`.
 
+### Debian, Ubuntu and derivatives
+
+Download the `.deb` from the [latest release](https://github.com/rylos/abb-agent/releases/latest)
+(x86_64, from 0.2.26 on) and install it:
+
+```sh
+sudo apt install ./abb-agent_<version>_amd64.deb
+```
+
+Its binaries are static, so it does not depend on the version of the distribution. Nothing runs
+until you set it up (see [Usage](#usage)). There is no apt repository: to update, install the
+package of the new release the same way, then `sudo systemctl restart abb-agent`.
+
 ### Other distributions
+
+`abb-agent-<version>-x86_64-static.tar.gz` in each release (from 0.2.26 on) has the same static binaries, the
+systemd units and the configuration. In the extracted folder:
+
+```sh
+sudo install -Dm755 abb-agent abb-restore -t /usr/bin
+sudo install -Dm644 abb-agent.service abb-agent-fixup.service -t /usr/lib/systemd/system
+sudo install -Dm644 abb-agent.tmpfiles /usr/lib/tmpfiles.d/abb-agent.conf
+sudo install -Dm644 abb-agent.toml /etc/abb-agent.toml   # not when updating: it is your configuration
+sudo systemctl daemon-reload
+sudo systemd-tmpfiles --create abb-agent.conf
+```
+
+The static binaries ask only the DNS and `/etc/hosts` for the NAS's name: use its address if it is
+known by a `.local` name.
 
 From source (Rust 1.88 or newer):
 

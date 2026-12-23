@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+# On an upgrade the service keeps running: stopping it would cancel a running backup.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  systemctl disable --now abb-agent.service abb-agent-fixup.service || true
+fi

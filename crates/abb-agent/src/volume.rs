@@ -44,7 +44,7 @@ impl Freeze {
         std::fs::create_dir_all(FROZEN_DIR)?;
         std::fs::write(&marker, mount)?;
         let mut arg: libc::c_int = 0;
-        if unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&dir), FIFREEZE, &mut arg) } != 0 {
+        if unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&dir), FIFREEZE as _, &mut arg) } != 0 {
             let e = std::io::Error::last_os_error();
             let _ = std::fs::remove_file(&marker);
             return Err(e.into());
@@ -56,7 +56,7 @@ impl Freeze {
 /// FITHAW on `dir`: `Ok(false)` if it was not frozen.
 fn thaw(dir: &std::fs::File) -> std::io::Result<bool> {
     let mut arg: libc::c_int = 0;
-    if unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(dir), FITHAW, &mut arg) } != 0 {
+    if unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(dir), FITHAW as _, &mut arg) } != 0 {
         let e = std::io::Error::last_os_error();
         return if e.raw_os_error() == Some(libc::EINVAL) { Ok(false) } else { Err(e) };
     }
