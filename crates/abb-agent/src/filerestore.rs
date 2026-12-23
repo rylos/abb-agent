@@ -10,6 +10,10 @@
 //! holes left sparse. Directories get their times at the end, deepest first, so that the files
 //! written inside do not change them.
 //!
+//! In a container the paths are the host's: whatever opens, replaces or removes one runs through
+//! `container::on_host`, where the kernel refuses to remove a mount point of the host. A
+//! descriptor opened there would not be enough.
+//!
 //! The daemon runs as root and the destination may hold directories other users can write:
 //! every path is opened one component at a time from "/" without following symlinks (see
 //! [`Writer::walk`]), and everything is done relative to directory and file descriptors.
@@ -285,7 +289,13 @@ pub fn run(sess: &Session, r: Restore) -> Result<()> {
         }
     };
     writer.abandon();
-    writer.apply_dir_metadata();
+    let applied = crate::container::on_host(|| {
+        writer.apply_dir_metadata();
+        Ok(())
+    });
+    if let Err(e) = applied {
+        eprintln!("file restore {id}: metadata of the folders not applied: {e}");
+    }
     let status = match outcome {
         Ok(()) => "complete",
         Err(Stop::Cancelled) => {
@@ -366,7 +376,11 @@ fn receive(sess: &Session, r: &Restore, writer: &mut Writer, report: &mut Report
             }
             continue;
         };
-        writer.handle(file, report);
+        crate::container::on_host(|| {
+            writer.handle(file, report);
+            Ok(())
+        })
+        .map_err(|e| Stop::Failed(format!("the host's files: {e}")))?;
         if int(&msg, "has_more") == 0 {
             return Ok(());
         }
@@ -390,7 +404,7 @@ fn precheck(ch: &mut Connection, msg: &Value) -> Result<()> {
         }
         // Only a hint for the server: what gets written is checked again then.
         if let Ok(full) = target(&root, &format!("{}/{}", dest.trim_end_matches('/'), rel.trim_start_matches('/')))
-            && std::fs::symlink_metadata(&full).is_ok()
+            && crate::container::on_host(|| std::fs::symlink_metadata(&full)).is_ok()
         {
             exist.push(p.clone());
         }
@@ -453,6 +467,8 @@ struct Writer {
     finished: HashSet<u64>,
     /// Directories restored, with their metadata, applied at the end.
     dirs: Vec<(PathBuf, Meta)>,
+    /// In a container: volume names of older versions that are not places on the host.
+    old_names: crate::container::Names,
 }
 
 /// Owner, permissions and times, each only if the server sent it.
@@ -579,6 +595,7 @@ impl Writer {
             current: None,
             finished: HashSet::new(),
             dirs: vec![],
+            old_names: crate::container::old_names(),
         }
     }
 
@@ -595,7 +612,12 @@ impl Writer {
         if self.finished.contains(&id) {
             return;
         }
-        let path = match target(&self.dest, &raw_path) {
+        let dir = int(f, "file_type") == TYPE_DIR;
+        let checked = target(&self.dest, &raw_path).and_then(|p| match crate::container::under_old_name(&p, dir, &self.old_names) {
+            Some(name) => Err(format!("{}: {}", p.display(), crate::container::old_name_error(name))),
+            None => Ok(p),
+        });
+        let path = match checked {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("file restore: {e}");
@@ -1092,7 +1114,7 @@ mod tests {
     }
 
     fn writer(dest: &Path, skip: bool) -> Writer {
-        Writer { dest: dest.to_path_buf(), skip_existing: skip, tmpfile: true, current: None, finished: HashSet::new(), dirs: vec![] }
+        Writer { dest: dest.to_path_buf(), skip_existing: skip, tmpfile: true, current: None, finished: HashSet::new(), dirs: vec![], old_names: Default::default() }
     }
 
     fn meta(mtime: i64) -> Meta {
@@ -1326,6 +1348,93 @@ mod tests {
         let m = Meta::from(&Value::map([("mode", Value::Int(0o100644)), ("mtime", Value::Int(7))])).unwrap();
         assert_eq!((m.uid, m.gid, m.atime, m.mtime), (None, None, None, Some(7)));
         assert!(Meta::from(&Value::map([("uid", Value::Int(0))])).is_none());
+    }
+
+    /// Runs `f` with the report of a restore, and gives the errors reported (0: done).
+    fn reported(f: impl FnOnce(&mut Report)) -> Vec<u64> {
+        let sess = Session::new(crate::state::State::default());
+        let r = Restore {
+            running_task_id: 1,
+            task_id: 1,
+            task_uuid: String::new(),
+            result_id: 1,
+            status: RUNNING,
+            destination: String::new(),
+            skip_existing: false,
+            encryption: false,
+            compression: false,
+        };
+        let mut report = Report { sess: &sess, r: &r, done: vec![], logs: vec![], last: Instant::now(), restored: 0, skipped: 0, failed: 0 };
+        f(&mut report);
+        report.done.iter().map(|d| int(d, "error")).collect()
+    }
+
+    #[test]
+    fn nothing_is_restored_under_an_old_name() {
+        let dir = scratch("oldname");
+        std::fs::write(dir.join("hosts"), b"127.0.0.1").unwrap();
+        let mut w = writer(&dir, false);
+        w.old_names = ["hosts", "gone"].map(|n| (dir.join(n).display().to_string(), "/dev/zz1".to_string())).into();
+        let folder = |id: u64, p: &str| {
+            Value::map([
+                ("id", Value::Int(id)),
+                ("path", Value::str(dir.join(p).to_str().unwrap())),
+                ("file_type", Value::Int(TYPE_DIR)),
+                ("mode", Value::Int(0o40755)),
+            ])
+        };
+        let errors = reported(|r| {
+            w.handle(&file(1, &dir.join("hosts/home/f"), 0, b"x", 1), r);
+            w.handle(&folder(2, "hosts"), r);
+            w.handle(&folder(3, "gone/home"), r);
+            // Another folder, and the host's own file of that name.
+            w.handle(&file(4, &dir.join("new/f"), 0, b"x", 1), r);
+        });
+        assert_eq!(errors, [DONE_ERROR, DONE_ERROR, DONE_ERROR, DONE_OK]);
+        assert_eq!(std::fs::read(dir.join("hosts")).unwrap(), b"127.0.0.1");
+        assert!(!dir.join("gone").exists());
+        assert_eq!(reported(|r| w.handle(&file(5, &dir.join("hosts"), 0, b"new", 3), r)), [DONE_OK]);
+        assert_eq!(std::fs::read(dir.join("hosts")).unwrap(), b"new");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a container as compose.yaml makes it (`--ignored`): a restore writes on the host, follows
+    /// the host's symlinks and leaves its mount points alone.
+    #[test]
+    #[ignore = "needs a privileged container with the host's /proc; writes to the host's /srv"]
+    fn restores_onto_the_host_from_a_container() {
+        use crate::container::on_host;
+        assert!(crate::container::sees_host());
+        let dir = PathBuf::from(format!("/srv/abb-restore-test-{}", std::process::id()));
+        let mnt = CString::new(dir.join("d/mnt").to_str().unwrap()).unwrap();
+        on_host(|| {
+            std::fs::create_dir_all(dir.join("d/mnt"))?;
+            std::fs::create_dir_all(dir.join("real"))?;
+            symlink(dir.join("real"), dir.join("link"))?;
+            let r = unsafe { libc::mount(c"none".as_ptr(), mnt.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) };
+            if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        })
+        .unwrap();
+        let handle = |w: &mut Writer, f: Value| {
+            reported(|r| on_host(|| { w.handle(&f, r); Ok(()) }).unwrap())
+        };
+        let mut w = writer(&dir, false);
+        assert_eq!(handle(&mut w, file(1, &dir.join("a/f"), 0, b"data", 4)), [DONE_OK]);
+        // A mount point, and a folder with one in it, in the way of a file.
+        assert_eq!(handle(&mut w, file(2, &dir.join("d/mnt"), 0, b"x", 1)), [DONE_ERROR]);
+        assert_eq!(handle(&mut w, file(4, &dir.join("d"), 0, b"x", 1)), [DONE_ERROR]);
+        // The destination is a symlink with an absolute target: the host's.
+        let link = dir.join("link");
+        assert_eq!(handle(&mut writer(&link, false), file(3, &link.join("g"), 0, b"g", 1)), [DONE_OK]);
+        assert!(!dir.exists(), "written in the container");
+        let mounted = crate::disk::mounts().unwrap().iter().any(|m| Path::new(&m.target) == dir.join("d/mnt"));
+        let read = |p: &str| on_host(|| std::fs::read(dir.join(p))).unwrap();
+        assert_eq!((read("a/f"), read("real/g"), mounted), (b"data".to_vec(), b"g".to_vec(), true));
+        on_host(|| {
+            unsafe { libc::umount2(mnt.as_ptr(), 0) };
+            std::fs::remove_dir_all(&dir)
+        })
+        .unwrap();
     }
 
     impl Writer {

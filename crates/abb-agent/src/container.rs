@@ -178,7 +178,7 @@ fn saved_names() -> Option<Names> {
 }
 
 /// The recorded names that mean something else, or nothing, on the host.
-fn old_names() -> Names {
+pub fn old_names() -> Names {
     match disk::mounts() {
         Ok(host) if sees_host() => not_on_host(saved_names().unwrap_or_default(), &host, &identity),
         _ => Names::new(),
@@ -296,7 +296,22 @@ fn upper_dir(own: &[Mount]) -> Option<PathBuf> {
 
 /// Why files cannot be restored onto the device from the portal, if they cannot.
 pub fn restore_refusal() -> Option<&'static str> {
-    inside().then_some("the agent runs in a container and does not restore files onto the host: use Download in the portal")
+    blind().then_some("the agent runs in a container and does not see the host's files: nothing is restored, use Download in the portal")
+}
+
+/// The old name under which `path` lies, if any: a version made with it means another place, and the
+/// request does not say which version it comes from. A file with that very name (the host's own
+/// /etc/hosts) is not concerned, a folder in its place is.
+pub fn under_old_name<'a>(path: &Path, dir: bool, old: &'a Names) -> Option<&'a str> {
+    old.keys().find(|n| path.starts_with(n) && (dir || path != Path::new(n))).map(String::as_str)
+}
+
+pub fn old_name_error(name: &str) -> String {
+    let elsewhere = if name == "/" { "use Download" } else { "use Download, or restore to another folder" };
+    format!(
+        "not restored, {name} was the name of another volume before the agent saw the host's mounts: {elsewhere}; {}",
+        forget("no version from then is left")
+    )
 }
 
 /// Why no backup can be made with this configuration, if none can: `exclude_subvolumes` is set in
@@ -411,6 +426,22 @@ mod tests {
         let custom = Selection::Custom(v(&["/etc/hosts"]));
         assert_eq!(selection(custom.clone()), (custom, false));
         assert_eq!(selection(Selection::System), (Selection::System, false));
+    }
+
+    #[test]
+    fn old_names_are_not_taken_for_paths_of_the_host() {
+        let old = names(&[("/data", "/dev/sda5"), ("/etc/hosts", "/dev/sda2")]);
+        let under = |p: &str, dir: bool| under_old_name(Path::new(p), dir, &old);
+        assert_eq!(under("/etc/hosts/home/u/f", false), Some("/etc/hosts"));
+        assert_eq!(under("/data/x", false), Some("/data"));
+        // The host's own file, but never a folder in its place.
+        assert_eq!(under("/etc/hosts", false), None);
+        assert_eq!(under("/etc/hosts", true), Some("/etc/hosts"));
+        assert_eq!(under("/etc/hostsfile", false), None);
+        assert_eq!(under("/mnt/data/x", false), None);
+        // Docker's btrfs driver: its disk was "/", no path is safe until the user says so.
+        assert_eq!(under_old_name(Path::new("/home/x"), false, &names(&[("/", "/dev/sda5")])), Some("/"));
+        assert!(!old_name_error("/").contains("another folder") && old_name_error("/data").contains("another folder"));
     }
 
     #[test]

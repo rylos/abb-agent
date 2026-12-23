@@ -62,12 +62,15 @@ fn folder(path: &str, dir_only: bool) -> Vec<Value> {
         // Folders are listed to choose where files are restored.
         return Vec::new();
     }
-    let Ok(rd) = std::fs::read_dir(path) else { return Vec::new() };
-    let mut entries: Vec<(String, bool)> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
-        .filter(|(_, d)| *d || !dir_only)
-        .collect();
+    let list = crate::container::on_host(|| {
+        let entries: Vec<(String, bool)> = std::fs::read_dir(path)?
+            .filter_map(|e| e.ok())
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
+            .filter(|(_, d)| *d || !dir_only)
+            .collect();
+        Ok(entries)
+    });
+    let Ok(mut entries) = list else { return Vec::new() };
     entries.sort();
     entries
         .into_iter()
