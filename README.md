@@ -394,9 +394,10 @@ Things that do not work yet, or have not been tested:
   while it is mounted read-write or held by the kernel; unmounted, it is copied as it is. MBR disks
   are not supported. btrfs quota groups are not updated for excluded subvolumes.
 - **btrfs checksums:** blake2b (`mkfs.btrfs --csum blake2`) is not supported: the backup fails
-  with `unsupported: csum_type 3 (blake2b)`. xxhash and sha256 should work but have not been
-  verified with an ABB server; browsing or restoring files of such a volume from the portal also
-  needs the NAS to read btrfs with that checksum. With sha256, the checksum tree the agent keeps
+  with `unsupported: csum_type 3 (blake2b)`. xxhash and sha256 need a NAS
+  whose kernel reads them (Linux 5.5 or later). Most DSM models run 4.4 or 3.10: there the NAS
+  cannot mount such a volume to check the version, and every backup that includes it is marked as
+  failed after the upload (#14). With sha256, the checksum tree the agent keeps
   in memory during a backup is eight times as large as with crc32c (about 8 MiB per GiB of data,
   more on an aged filesystem), and verifying the data sent takes more CPU.
 - **Excluded btrfs subvolumes** are left out by editing their parent directory in the image. When
