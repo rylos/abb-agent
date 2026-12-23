@@ -9,10 +9,11 @@ use std::ffi::CString;
 
 fn statvfs(path: &str) -> Option<(u64, u64)> {
     let c = CString::new(path).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
+    let st = crate::container::on_host(|| {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 { Ok(st) } else { Err(std::io::Error::last_os_error()) }
+    })
+    .ok()?;
     let f = st.f_frsize as u64;
     Some((st.f_blocks as u64 * f, st.f_bavail as u64 * f))
 }
@@ -57,6 +58,10 @@ fn volumes() -> Vec<Value> {
 
 /// Subdirectories (or entries, without `dir_only`) of `path`.
 fn folder(path: &str, dir_only: bool) -> Vec<Value> {
+    if crate::container::restore_refusal().is_some() {
+        // Folders are listed to choose where files are restored.
+        return Vec::new();
+    }
     let Ok(rd) = std::fs::read_dir(path) else { return Vec::new() };
     let mut entries: Vec<(String, bool)> = rd
         .filter_map(|e| e.ok())

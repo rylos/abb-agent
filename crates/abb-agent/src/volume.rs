@@ -2,6 +2,7 @@
 //! ext2/3/4 (unmounted, read-only, or mounted read-write: frozen just long enough to capture
 //! the metadata, or for the whole upload if configured so).
 
+use crate::container;
 use crate::disk::{Fs, Partition};
 use abb_proto::transport::{Error, Result};
 use btrfs_image::cbt::{self, CbtMeta, Digests};
@@ -34,12 +35,12 @@ impl Freeze {
     /// Whether the filesystem at `mount` holds a path the agent or the system writes to all the
     /// time: it can only be frozen for an instant.
     fn holds_live_paths(mount: &str) -> bool {
-        let Ok(dev) = std::fs::metadata(mount).map(|m| m.dev()) else { return true };
-        NEVER_FROZEN.iter().any(|p| std::fs::metadata(p).is_ok_and(|m| m.dev() == dev))
+        let Ok(dev) = container::on_host(|| std::fs::metadata(mount)).map(|m| m.dev()) else { return true };
+        NEVER_FROZEN.iter().any(|p| std::fs::metadata(p).is_ok_and(|m| m.dev() == dev)) || container::keeps_files_on(dev, NEVER_FROZEN)
     }
 
     fn new(mount: &str) -> Result<Freeze> {
-        let dir = std::fs::File::open(mount)?;
+        let dir = container::on_host(|| std::fs::File::open(mount))?;
         let marker = std::path::Path::new(FROZEN_DIR).join(dir.metadata()?.dev().to_string());
         std::fs::create_dir_all(FROZEN_DIR)?;
         std::fs::write(&marker, mount)?;
@@ -81,17 +82,33 @@ pub fn thaw_leftovers() {
     for e in entries.flatten() {
         let marker = e.path();
         let dev = e.file_name().to_string_lossy().parse::<u64>().ok();
-        if let (Some(dev), Ok(mount)) = (dev, std::fs::read_to_string(&marker))
-            && let Ok(dir) = std::fs::File::open(&mount)
-            && dir.metadata().is_ok_and(|m| m.dev() == dev)
-        {
-            match thaw(&dir) {
-                Ok(true) => eprintln!("{mount}: thawed (left frozen by an interrupted backup)"),
-                Ok(false) => {}
-                Err(e) => {
-                    eprintln!("thaw {mount}: {e}");
+        if let (Some(dev), Ok(mount)) = (dev, std::fs::read_to_string(&marker)) {
+            let there = |dir: &std::fs::File| dir.metadata().is_ok_and(|m| m.dev() == dev);
+            let mut dir = std::fs::File::open(&mount).ok().filter(there);
+            if dir.is_none() && container::inside() {
+                // The path is the host's or that of another container.
+                let mut paths = vec![mount.clone()];
+                paths.extend(crate::disk::mounts_of_number(&crate::disk::mounts().unwrap_or_default(), dev));
+                dir = paths.iter().find_map(|p| container::on_host(|| std::fs::File::open(p)).ok().filter(there));
+            }
+            match dir {
+                Some(dir) => match thaw(&dir) {
+                    Ok(true) => eprintln!("{mount}: thawed (left frozen by an interrupted backup)"),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("thaw {mount}: {e}");
+                        continue;
+                    }
+                },
+                None if container::inside() && crate::disk::maybe_mounted(dev) => {
+                    eprintln!(
+                        "{mount}: an interrupted backup may have left it frozen, and it cannot be reached from this \
+                         container: run `fsfreeze -u` on its mount point on the host, then delete {}",
+                        marker.display()
+                    );
                     continue;
                 }
+                None => {}
             }
         }
         let _ = std::fs::remove_file(&marker);
@@ -455,7 +472,8 @@ impl Vol {
         let inodes = x.inodes.as_ref()?;
         // The inode tables on the device lag behind the journal: ask the kernel instead, by
         // inode number and generation (ext's file handle).
-        let dir = std::fs::File::open(x.mount.as_ref()?).ok()?;
+        let mount = x.mount.as_ref()?;
+        let dir = container::on_host(|| std::fs::File::open(mount)).ok()?;
         #[repr(C)]
         struct Handle {
             bytes: u32,
@@ -570,7 +588,8 @@ fn swapfiles(device: &std::path::Path) -> Vec<u32> {
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             let (path, kind) = (f.next()?, f.next()?);
-            let m = std::fs::metadata(path.replace("\\040", " ")).ok()?;
+            // The kernel gives the host's paths, in a container too.
+            let m = container::on_host(|| std::fs::metadata(path.replace("\\040", " "))).ok()?;
             (kind == "file" && m.dev() == rdev).then_some(m.ino() as u32)
         })
         .collect()

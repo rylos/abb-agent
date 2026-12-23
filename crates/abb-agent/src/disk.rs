@@ -1,8 +1,9 @@
 //! Discovery of disks, GPT partitions, filesystems and mounts, without external programs
-//! (sysfs, GPT table read from the disk, filesystem superblocks, /proc/self/mountinfo).
+//! (sysfs, GPT table read from the disk, filesystem superblocks, mountinfo).
 
 use btrfs_image::device::Device;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const GUID_ESP: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
@@ -266,7 +267,10 @@ pub fn system_disk() -> std::io::Result<String> {
     parent_disk(&dev.file_name().unwrap().to_string_lossy())
 }
 
+#[derive(Debug)]
 pub struct Mount {
+    /// What of the filesystem is mounted: "/" for all of it.
+    pub root: String,
     pub source: String,
     pub target: String,
     /// Superblock options ("rw,…" or "ro,…").
@@ -275,19 +279,26 @@ pub struct Mount {
     pub dev: String,
 }
 
+/// What is mounted on the machine: in a container, on the host if the agent sees it.
 pub fn mounts() -> std::io::Result<Vec<Mount>> {
+    Ok(parse_mountinfo(&crate::container::mountinfo()?))
+}
+
+/// What is mounted where the agent itself runs.
+pub fn own_mounts() -> std::io::Result<Vec<Mount>> {
     Ok(parse_mountinfo(&fs::read_to_string("/proc/self/mountinfo")?))
 }
 
-fn parse_mountinfo(text: &str) -> Vec<Mount> {
+pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|l| {
             let (a, b) = l.split_once(" - ")?;
             let dev = a.split(' ').nth(2)?.to_string();
+            let root = unescape(a.split(' ').nth(3)?);
             let target = unescape(a.split(' ').nth(4)?);
             let source = unescape(b.split(' ').nth(1)?);
             let super_options = b.split(' ').nth(2).unwrap_or("").to_string();
-            Some(Mount { source, target, super_options, dev })
+            Some(Mount { root, source, target, super_options, dev })
         })
         .collect()
 }
@@ -304,6 +315,43 @@ fn mounts_of<'a>(mounts: &'a [Mount], dev: &str, devpath: &Path) -> Vec<&'a Moun
                 || fs::canonicalize(&m.source).is_ok_and(|p| p == devpath)
         })
         .collect()
+}
+
+/// Where that block device is mounted, the path that names it first, and whether it is read-only.
+pub fn mounted_at(mounts: &[Mount], dev: &str, devpath: &Path) -> (Vec<String>, bool) {
+    let mine = mounts_of(mounts, dev, devpath);
+    let read_only = mine.iter().all(|m| m.super_options.split(',').any(|o| o == "ro"));
+    let mut targets: Vec<String> = mine.iter().map(|m| m.target.clone()).collect();
+    targets.sort_by_key(|t| (t != "/", t.len()));
+    (targets, read_only)
+}
+
+/// The block device with number `dev` exists and may be mounted somewhere: it can only be ruled out
+/// by opening it exclusively.
+pub fn maybe_mounted(dev: u64) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let sys = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
+    let Ok(sys) = fs::canonicalize(sys) else { return false };
+    let node = Path::new("/dev").join(sys.file_name().unwrap_or_default());
+    fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(node).is_err()
+}
+
+/// The UUID of the filesystem on the block device `source` of a mount: unlike the device's name, it
+/// is the same after a reboot.
+pub fn uuid_of(source: &str) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let path = fs::canonicalize(source).ok()?;
+    if !fs::metadata(&path).ok()?.file_type().is_block_device() {
+        return None;
+    }
+    let (_, uuid) = probe_fs(&Device::open(&path).ok()?, 0, u64::MAX).ok()?;
+    (!uuid.is_empty()).then_some(uuid)
+}
+
+/// The paths where the filesystem with device number `dev` is mounted.
+pub fn mounts_of_number(mounts: &[Mount], dev: u64) -> Vec<String> {
+    let dev = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    mounts.iter().filter(|m| m.dev == dev).map(|m| m.target.clone()).collect()
 }
 
 /// The kernel holds the block device exclusively (a mount, ZFS, md, device-mapper, swap): an
@@ -356,11 +404,15 @@ pub fn scan(name: &str) -> std::io::Result<Disk> {
         let type_guid = gpt.iter().find(|(n, _)| *n == number).map(|(_, g)| g.clone()).unwrap_or_default();
         let (fs, fs_uuid) = probe_fs(&dev, offset, length)?;
         let pdev = PathBuf::from(format!("/dev/{pname}"));
-        let mine = mounts_of(&mounts, &read_trim(psys.join("dev")).unwrap_or_default(), &pdev);
-        let read_only = mine.iter().all(|m| m.super_options.split(',').any(|o| o == "ro"));
-        let busy = mine.is_empty() && claimed(&pdev);
-        let mut targets: Vec<&str> = mine.iter().map(|m| m.target.as_str()).collect();
-        targets.sort_by_key(|t| (*t != "/", t.len()));
+        let (targets, read_only) = mounted_at(&mounts, &read_trim(psys.join("dev")).unwrap_or_default(), &pdev);
+        let mut mount_path = targets.first().cloned().unwrap_or_default();
+        if crate::container::sees_host() && matches!(fs, Fs::Ext(_)) {
+            // Where the filesystem can be opened and frozen, not under another mount.
+            let rdev = fs::metadata(&pdev)?.rdev();
+            let there = |t: &&String| crate::container::on_host(|| fs::metadata(t)).is_ok_and(|m| m.dev() == rdev);
+            mount_path = targets.iter().find(there).cloned().unwrap_or_default();
+        }
+        let busy = mount_path.is_empty() && claimed(&pdev);
         partitions.push(Partition {
             name: pname,
             number,
@@ -369,8 +421,8 @@ pub fn scan(name: &str) -> std::io::Result<Disk> {
             type_guid,
             fs,
             fs_uuid,
-            mount_path: targets.first().map(|t| t.to_string()).unwrap_or_default(),
-            mounts: targets.iter().map(|t| t.to_string()).collect(),
+            mount_path,
+            mounts: targets,
             read_only,
             busy,
         });
@@ -495,6 +547,8 @@ mod tests {
         // btrfs: anonymous number, found by its source.
         let home = mounts_of(&m, "259:3", Path::new("/dev/nvme0n1p3"));
         assert_eq!(home.iter().map(|m| m.target.as_str()).collect::<Vec<_>>(), ["/home"]);
+        assert_eq!(mounts_of_number(&m, libc::makedev(259, 4)), ["/mnt/my disk"]);
+        assert!(!maybe_mounted(libc::makedev(4095, 1)), "no such device");
         // Nothing else claims an unrelated device.
         assert!(mounts_of(&m, "8:1", Path::new("/dev/zzsda1")).is_empty());
     }

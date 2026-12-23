@@ -14,6 +14,7 @@ use abb_proto::transport::{Error, Result};
 use abb_proto::{Connection, Value};
 use btrfs_image::cbt::{CbtMeta, Digests};
 use serde_json::{Value as Json, json};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -212,7 +213,8 @@ fn is_excluded(intervals: &[Interval], p: &Partition) -> bool {
 
 /// The image can boot: no system volume is missing (swap does not count).
 fn is_bootable(disks: &[(Disk, Vec<Interval>)]) -> bool {
-    disks.iter().any(|(d, _)| d.partitions.iter().any(|p| p.mounts.iter().any(|m| m == "/")))
+    !crate::container::blind()
+        && disks.iter().any(|(d, _)| d.partitions.iter().any(|p| p.mounts.iter().any(|m| m == "/")))
         && disks.iter().all(|(d, iv)| {
             d.partitions
                 .iter()
@@ -623,9 +625,13 @@ fn flock(path: &str, create: bool, wait: bool) -> Result<Option<std::fs::File>> 
         // Left readable by an older version.
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
+    lock_file(f, path, wait).map(Some)
+}
+
+fn lock_file(f: std::fs::File, path: &str, wait: bool) -> Result<std::fs::File> {
     loop {
         if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&f), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(f));
+            return Ok(f);
         }
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
@@ -769,6 +775,16 @@ pub fn run(sess: &Session, trigger: Trigger) -> Result<()> {
             crate::ui::busy(&format!("waiting for {l} (another backup job)"));
         }
         _shared.push(flock(l, false, true)?);
+        if crate::container::sees_host() {
+            // The host's too, unless it is the same file (locked twice, it would wait for itself).
+            let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+            if let Ok(f) = crate::container::on_host(|| std::fs::File::open(l))
+                && f.metadata().ok().map(id) != std::fs::metadata(l).ok().map(id)
+            {
+                eprintln!("waiting for {l} on the host");
+                _shared.push(Some(lock_file(f, l, true)?));
+            }
+        }
     }
     // A backup killed while a filesystem was frozen (no service restart since).
     crate::volume::thaw_leftovers();
@@ -807,7 +823,9 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
     crate::ui::row("Server", &format!("{}:{} · user {}", sess.state.server, sess.state.port, sess.state.username));
     crate::ui::row("Task", &format!("#{task_id} {task_name}"));
 
+    let (selection, again) = crate::container::selection(selection);
     let ((disks, volume_parts), missed) = scan_disks(&selection)?;
+    let missed = missed || again;
     remove_stale_snapshots(&volume_parts);
 
     let base = sess.call(
@@ -1247,6 +1265,86 @@ mod tests {
         for s in ["", "complete", "partial", "success", "running", "backing_up"] {
             assert!(!rejected(s), "{s}");
         }
+    }
+
+    /// The host's root btrfs on zzsda2, its ESP, an ext4 mounted on /mnt/data and an ext4 that is
+    /// not, as the mount table of each place shows them.
+    fn seen_through(mountinfo: &str) -> Disk {
+        let mounts = disk::parse_mountinfo(mountinfo);
+        let mut esp = part("zzsda1", 1, 1 << 20, Fs::Vfat, "AB-CD");
+        esp.type_guid = disk::GUID_ESP.into();
+        let root = part("zzsda2", 2, 2 << 30, Fs::Btrfs, "r");
+        let data = part("zzsda3", 3, 4 << 30, Fs::Ext(4), "d");
+        let parts = vec![esp, root, data].into_iter().map(|mut p| {
+            (p.mounts, p.read_only) = disk::mounted_at(&mounts, &format!("8:{}", p.number), &p.device());
+            p.mount_path = p.mounts.first().cloned().unwrap_or_default();
+            p.busy = p.mounts.is_empty() && p.number != 1;
+            p
+        });
+        let mut d = disk("zzsda", parts.collect());
+        d.size = 8 << 30;
+        d
+    }
+
+    const ON_HOST: &str = "\
+22 1 0:31 /@ / rw,relatime shared:1 - btrfs /dev/zzsda2 rw,subvol=/@
+23 22 0:32 /@home /home rw - btrfs /dev/zzsda2 rw,subvol=/@home
+24 22 8:1 / /boot/efi rw - vfat /dev/zzsda1 rw
+25 22 8:3 / /mnt/data rw - ext4 /dev/zzsda3 rw
+";
+    const IN_DOCKER: &str = "\
+500 400 0:55 / / rw - overlay overlay rw,upperdir=/var/lib/docker/overlay2/ab/diff
+501 500 0:31 /@/usr/lib/os-release /usr/lib/os-release ro - btrfs /dev/zzsda2 rw,subvol=/@
+502 500 0:31 /@/var/lib/docker/containers/ab/hosts /etc/hosts rw - btrfs /dev/zzsda2 rw,subvol=/@
+503 500 8:3 / /mnt/data ro - ext4 /dev/zzsda3 rw
+";
+    const IN_PODMAN: &str = "\
+500 400 0:55 / / rw - overlay overlay rw,upperdir=/var/lib/containers/storage/overlay/ab/diff
+501 500 0:31 /@/usr/bin/catatonit /run/podman-init ro - btrfs /dev/zzsda2 rw,subvol=/@
+502 500 0:31 /@/usr/lib/os-release /usr/lib/os-release ro - btrfs /dev/zzsda2 rw,subvol=/@
+";
+    /// Docker's btrfs driver, its data on the ext4's neighbour: the container's / is a subvolume.
+    const ON_BTRFS_DRIVER: &str = "\
+500 400 0:40 /@/var/lib/docker/btrfs/subvolumes/ab / rw - btrfs /dev/zzsda2 rw
+";
+    /// `-v /:/host`: the names carry its prefix.
+    const HOST_ROOT_BOUND: &str = "\
+500 400 0:55 / / rw - overlay overlay rw
+501 500 0:31 /@ /host rw - btrfs /dev/zzsda2 rw
+502 501 8:1 / /host/boot/efi rw - vfat /dev/zzsda1 rw
+503 501 8:3 / /host/mnt/data rw - ext4 /dev/zzsda3 rw
+";
+
+    #[test]
+    fn a_container_names_the_volumes_right_only_with_the_mounts_of_the_host() {
+        let names = |t: &str| seen_through(t).partitions.iter().map(alias).collect::<Vec<_>>();
+        assert_eq!(names(ON_HOST), ["/boot/efi", "/", "/mnt/data"]);
+        assert_eq!(names(IN_DOCKER), ["/dev/zzsda1", "/etc/hosts", "/mnt/data"]);
+        assert_eq!(names(IN_PODMAN), ["/dev/zzsda1", "/run/podman-init", "/dev/zzsda3"]);
+        assert_eq!(names(ON_BTRFS_DRIVER), ["/dev/zzsda1", "/", "/dev/zzsda3"]);
+        assert_eq!(names(HOST_ROOT_BOUND), ["/host/boot/efi", "/host", "/host/mnt/data"]);
+    }
+
+    #[test]
+    fn system_volumes_and_bootability_come_from_the_mounts_of_the_host() {
+        let planned = |t: &str, sel: &Selection| {
+            let d = seen_through(t);
+            let iv = plan(&d, &mut Vec::new(), sel);
+            let sent: Vec<String> = d.partitions.iter().filter(|p| skip_of(&iv, p).is_none()).map(|p| p.name.clone()).collect();
+            // What the mount map marks as system (`spec`).
+            let system: Vec<String> = d.partitions.iter().filter(|p| is_system(p)).map(|p| p.mount_path.clone()).collect();
+            (sent, system, is_bootable(&[(d, iv)]))
+        };
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let all = v(&["zzsda1", "zzsda2", "zzsda3"]);
+        assert_eq!(planned(ON_HOST, &Selection::WholeDevice), (all.clone(), v(&["/boot/efi", "/"]), true));
+        assert_eq!(planned(ON_HOST, &Selection::System), (v(&["zzsda1", "zzsda2"]), v(&["/boot/efi", "/"]), true));
+        assert_eq!(planned(ON_HOST, &Selection::Custom(v(&["/mnt/data"]))), (v(&["zzsda3"]), v(&["/boot/efi", "/"]), false));
+        // Today's agent, and one that does not see the host.
+        assert_eq!(planned(IN_DOCKER, &Selection::WholeDevice), (all, v(&[""]), false));
+        assert_eq!(planned(IN_DOCKER, &Selection::System), (v(&["zzsda1"]), v(&[""]), false));
+        // An ext4 not mounted in the container cannot be frozen: left out.
+        assert_eq!(planned(IN_PODMAN, &Selection::WholeDevice).0, v(&["zzsda1", "zzsda2"]));
     }
 
     #[test]

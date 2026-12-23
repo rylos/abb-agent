@@ -564,6 +564,7 @@ fn daemon() {
     let sess = load();
     control::handle_stop_signals();
     backup::startup_cleanup();
+    container::remember_names();
     // On SIGTERM: wait for the running backup to cancel and clean up, then exit.
     spawn_vital("stop", || {
         loop {

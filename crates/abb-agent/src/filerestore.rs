@@ -261,7 +261,11 @@ pub fn run(sess: &Session, r: Restore) -> Result<()> {
     let mut report = Report { sess, r: &r, done: vec![], logs: vec![], last: Instant::now(), restored: 0, skipped: 0, failed: 0 };
     let mut writer = Writer::new(&r);
     let mut attempts = 0;
+    let refused = crate::container::restore_refusal();
     let outcome = loop {
+        if let Some(why) = refused {
+            break Err(Stop::Failed(why.into()));
+        }
         match receive(sess, &r, &mut writer, &mut report) {
             Ok(()) => break Ok(()),
             Err(Stop::Disconnected(e)) if attempts < 5 => {
