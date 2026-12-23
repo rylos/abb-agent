@@ -77,13 +77,15 @@ fn string(v: &Value, k: &str) -> Result<String> {
 }
 
 /// Initial pairing: `auth` with username and password, then `confirm_auth`, which creates
-/// the device and the task (from the default template) on the server.
-pub fn pair(server: &str, port: u16, username: &str, password: &str, otp: Option<&str>) -> Result<State> {
+/// the device and the task (from the default template) on the server. `known_uuid`: the device
+/// this machine was paired as before, for a machine whose hardware UUID cannot be read (without
+/// it, a new device).
+pub fn pair(server: &str, port: u16, username: &str, password: &str, otp: Option<&str>, known_uuid: Option<&str>) -> Result<State> {
     let mut c = Connection::open(server, port, None)?;
     let (fingerprint, key) = (c.fingerprint, c.key);
     let info = c.call(&request("query_server_info", vec![]))?;
     drop(c);
-    let host = Host::detect(None);
+    let host = Host::detect(known_uuid);
     eprintln!(
         "server {} (ds_id {}), certificate {}",
         server,
