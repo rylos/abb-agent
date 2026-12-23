@@ -33,24 +33,18 @@ pub struct Prepared {
     mounted_by_us: bool,
 }
 
-/// Volume root, already mounted or mounted by us at `/run/abb-agent/top-<uuid>`.
+/// Volume root, already mounted or mounted by us at `/run/abb-agent/top-<uuid>`. In a container
+/// (`ABB_AGENT_CONTAINER`, see abb-agent's container.rs) only ours: one that comes from the host may
+/// be read-only, and goes away with the host's.
 pub fn top_mount(dev: &Path, uuid: &str) -> Result<(PathBuf, bool), Error> {
     let dev = std::fs::canonicalize(dev)?;
     let info = std::fs::read_to_string("/proc/self/mountinfo")?;
-    for l in info.lines() {
-        let Some((a, b)) = l.split_once(" - ") else { continue };
-        let f: Vec<&str> = a.split(' ').collect();
-        let g: Vec<&str> = b.split(' ').collect();
-        if g.len() >= 2
-            && g[0] == "btrfs"
-            && f.len() >= 5
-            && f[3] == "/"
-            && std::fs::canonicalize(g[1]).is_ok_and(|p| p == dev)
-        {
-            return Ok((PathBuf::from(f[4].replace("\\040", " ")), false));
-        }
-    }
     let target = PathBuf::from(format!("/run/abb-agent/top-{uuid}"));
+    let container = std::env::var_os("ABB_AGENT_CONTAINER").is_some_and(|v| !v.is_empty() && v != "0");
+    let is_dev = |source: &str| std::fs::canonicalize(source).is_ok_and(|p| p == dev);
+    if let Some(top) = mounted_top(&info, is_dev, container.then_some(target.as_path())) {
+        return Ok((top, false));
+    }
     std::fs::create_dir_all(&target)?;
     let c = |s: &str| CString::new(s).unwrap();
     let (src, tgt) = (c(&dev.to_string_lossy()), c(&target.to_string_lossy()));
@@ -67,6 +61,20 @@ pub fn top_mount(dev: &Path, uuid: &str) -> Result<(PathBuf, bool), Error> {
         return Err(Error::Io(std::io::Error::last_os_error()));
     }
     Ok((target, true))
+}
+
+/// Where the top level of a btrfs device (`is_dev` its source) is mounted; `only`: there or nowhere.
+fn mounted_top(mountinfo: &str, is_dev: impl Fn(&str) -> bool, only: Option<&Path>) -> Option<PathBuf> {
+    mountinfo.lines().find_map(|l| {
+        let (a, b) = l.split_once(" - ")?;
+        let f: Vec<&str> = a.split(' ').collect();
+        let g: Vec<&str> = b.split(' ').collect();
+        if g.len() < 2 || g[0] != "btrfs" || f.len() < 5 || f[3] != "/" {
+            return None;
+        }
+        let target = PathBuf::from(f[4].replace("\\040", " "));
+        (only.is_none_or(|o| o == target) && is_dev(g[1])).then_some(target)
+    })
 }
 
 /// `run_name`: name of this run's snapshot directory (e.g. "20261020T1530").
@@ -391,5 +399,28 @@ impl Prepared {
             let _ = std::fs::remove_dir(&self.top);
         }
         first.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_container_uses_only_the_agents_own_mount_of_the_top_level() {
+        const INFO: &str = "\
+500 400 0:55 / / rw - overlay overlay rw
+501 500 0:31 /@ /host rw - btrfs /dev/zz1 rw
+502 501 0:32 / /host/mnt/my\\040pool ro - btrfs /dev/zz1 rw
+503 500 0:33 / /mnt/other rw - btrfs /dev/zz2 rw
+";
+        let top = |info: &str, only: Option<&str>| mounted_top(info, |s| s == "/dev/zz1", only.map(Path::new));
+        let ours = "/run/abb-agent/top-u";
+        // On a host: whichever is mounted. A subvolume is not the top level.
+        assert_eq!(top(INFO, None), Some(PathBuf::from("/host/mnt/my pool")));
+        assert_eq!(top(INFO, Some(ours)), None);
+        // Left by a failed attempt: found again, not mounted over.
+        let left = format!("{INFO}504 500 0:32 / {ours} rw - btrfs /dev/zz1 rw\n");
+        assert_eq!(top(&left, Some(ours)), Some(PathBuf::from(ours)));
     }
 }
