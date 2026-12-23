@@ -982,6 +982,11 @@ fn run_inner(
     missed: bool,
     check_complete: &dyn Fn(&str) -> Result<()>,
 ) -> Result<bool> {
+    // Here and not earlier: the server knows the backup has started and is told that it failed;
+    // otherwise one started from the console would stay queued and be tried again for ever.
+    if let Some(why) = crate::container::refusal() {
+        return Err(Error::Protocol(why));
+    }
     let sess = job.sess;
     job.log(c, LOG_DEVICE_INFO, None);
     scripts::run(job, c, &task.scripts, Hook::Pre, version_id)?;
@@ -1114,6 +1119,9 @@ fn run_inner(
 pub fn bench(names: Vec<String>, limit: Option<u64>, image: Option<&str>) -> Result<()> {
     // It takes snapshots and may freeze filesystems like a backup: not at the same time as one.
     let _lock = flock(LOCK, true, false)?;
+    if let Some(why) = crate::container::refusal() {
+        eprintln!("a backup would fail: {why}");
+    }
     let mut disks = Vec::new();
     let mut volume_parts = Vec::new();
     for n in names {

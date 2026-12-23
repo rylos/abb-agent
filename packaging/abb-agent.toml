@@ -47,6 +47,7 @@
 # allowed). In the restored system they no longer exist: btrfs removes them on the first mount.
 # Their data is not sent unless other subvolumes (e.g. snapshots of them) still use it, so list
 # those snapshots too. Subvolumes nested inside an excluded one are excluded with it.
+# Not in a container, where nothing recreates them at boot after a restore: every backup fails.
 # Example: exclude_subvolumes = ["@games", "btrbk_snapshots/@games.*"]
 # exclude_subvolumes = []
 

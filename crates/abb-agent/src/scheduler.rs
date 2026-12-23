@@ -27,6 +27,16 @@ fn boot_time() -> u64 {
         .unwrap_or(0)
 }
 
+/// The local settings in effect.
+pub fn local_schedule() -> LocalSchedule {
+    let mut sc = config::get().schedule.clone();
+    if crate::container::refusal().is_some() {
+        // Trying again cannot succeed until the configuration is changed.
+        sc.retry_minutes = 0;
+    }
+    sc
+}
+
 /// Backup due from the local settings: when, and with which trigger. `since`: when the agent
 /// first ran its scheduler, from which the interval counts until a backup has been attempted.
 pub fn local_due(sc: &LocalSchedule, last: &LastRun, since: u64) -> Option<(u64, LocalTrigger)> {
@@ -237,7 +247,7 @@ pub fn run(sess: Session, worker: Sender<LocalTrigger>) {
         if !control::busy() && !crate::backup::in_progress() {
             let t = now();
             let console = task.as_ref().and_then(console_due).filter(|&d| d <= t);
-            let local = local_due(&config::get().schedule, &LastRun::load(), since).filter(|d| d.0 <= t);
+            let local = local_due(&local_schedule(), &LastRun::load(), since).filter(|d| d.0 <= t);
             let due = console.is_some() || local.is_some();
             // `only_if` (e.g. "on the home network"): the backup stays due until it holds.
             let held = due && !crate::hooks::allowed();
