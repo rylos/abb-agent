@@ -1001,12 +1001,19 @@ mod at {
         if !is_dir(&lstat(d, n)?) {
             return unlink(d, n);
         }
+        // Tried before anything in it is touched: a mount point fails here (EBUSY), with the
+        // filesystem mounted on it intact.
+        let rmdir = || cvt(unsafe { libc::unlinkat(d.as_raw_fd(), n.as_ptr(), libc::AT_REMOVEDIR) }).map(drop);
+        match rmdir() {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
+            r => return r,
+        }
         let sub = open_dir(d, n)?;
         for e in entries(&sub)? {
             remove_tree(std::os::fd::AsFd::as_fd(&sub), &e)?;
         }
         drop(sub);
-        cvt(unsafe { libc::unlinkat(d.as_raw_fd(), n.as_ptr(), libc::AT_REMOVEDIR) }).map(drop)
+        rmdir()
     }
 
     /// Names in the directory `d`, without `.` and `..`.
@@ -1251,6 +1258,25 @@ mod tests {
         assert_eq!(writer(&dest, false).piece(1, &d, &file(1, &d, 0, b"file", 4), false).unwrap(), Some(LOG_REPLACED));
         assert_eq!(std::fs::read(&d).unwrap(), b"file");
         assert_eq!(std::fs::read(out.join("keep")).unwrap(), b"k");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// As root (`--ignored`): it mounts a tmpfs where files are to be restored.
+    #[test]
+    #[ignore = "needs root: mounts a tmpfs in the temporary directory"]
+    fn mounted_filesystem_in_the_way_kept() {
+        let dir = scratch("mounted");
+        let mnt = dir.join("d/e/mnt");
+        std::fs::create_dir_all(&mnt).unwrap();
+        let c = CString::new(mnt.to_str().unwrap()).unwrap();
+        let r = unsafe { libc::mount(c"none".as_ptr(), c.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) };
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        std::fs::write(mnt.join("keep"), b"k").unwrap();
+        // A file goes where it is mounted, then where a folder above it is.
+        let failed = [&mnt, &dir.join("d")].map(|p| writer(&dir, false).piece(1, p, &file(1, p, 0, b"file", 4), false).is_err());
+        let kept = std::fs::read(mnt.join("keep"));
+        unsafe { libc::umount2(c.as_ptr(), 0) };
+        assert_eq!((failed, kept.unwrap_or_default()), ([true, true], b"k".to_vec()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
