@@ -1,0 +1,42 @@
+# abb-agent in a container: see "Docker" in the README.
+name: abb-agent
+
+services:
+  abb-agent:
+    container_name: abb-agent
+    image: abb-agent
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    # The agent reads the raw disks, mounts btrfs volumes, makes snapshots in them and freezes ext
+    # filesystems.
+    privileged: true
+    network_mode: host
+    # The machine's name in the ABB console is the host's.
+    uts: host
+    # Reaps the processes that hooks leave behind.
+    init: true
+    restart: unless-stopped
+    # Time to cancel a running backup and clean up, as in abb-agent.service.
+    stop_grace_period: 15m
+    volumes:
+      - /dev:/dev
+      # The host's mounts: volumes get their names from them, and mounted ext filesystems are frozen
+      # through them. Read-only protects /proc itself, not the host's files.
+      - /proc:/host/proc:ro
+      # The marks of filesystems left frozen by a killed backup: a new container thaws them.
+      - /run/abb-agent:/run/abb-agent
+      # The lock that allows one backup at a time. Without this line a second agent, in another
+      # container or on the host, would thaw the filesystems and delete the snapshots of a backup
+      # that is running. Also the locks of other backup jobs (schedule.wait_locks).
+      - /run/lock:/run/lock
+      # The pairing, and what incremental backups are computed from: `down -v` deletes it.
+      - state:/var/lib/abb-agent
+      # What the agent tells the NAS about this machine: distribution and time zone.
+      - /etc/os-release:/etc/os-release:ro
+      - /etc/localtime:/etc/localtime:ro
+      # Settings: copy ../abb-agent.toml to this folder, edit it and uncomment this line.
+      # - ./abb-agent.toml:/etc/abb-agent.toml:ro
+
+volumes:
+  state:

@@ -176,6 +176,57 @@ sudo install -Dm644 packaging/systemd/abb-agent.tmpfiles /usr/lib/tmpfiles.d/abb
 sudo install -Dm644 packaging/abb-agent.toml /etc/abb-agent.toml
 ```
 
+### Docker
+
+On other distributions the agent can run in a container, with nothing but Docker on the host. From
+the source tree (for a release, check out its tag and [verify it](#verifying-a-release)):
+
+```sh
+cd packaging/docker
+sudo docker compose up -d --build
+sudo docker exec -it abb-agent abb-agent connect -a nas.example.lan -u backupuser
+```
+
+The first backup starts as soon as the machine is paired, and takes every internal disk. To choose
+the disks or change any other setting, do this in `packaging/docker` before `docker compose up`:
+
+1. Copy the configuration there: `cp ../abb-agent.toml .`
+2. Edit the copy. Its comments explain every setting.
+3. In [`compose.yaml`](packaging/docker/compose.yaml), uncomment the line with `./abb-agent.toml`.
+
+After a later change to the copy, run `sudo docker compose restart`.
+
+The other commands work the same way, e.g. `docker exec abb-agent abb-agent status`, and
+`docker logs abb-agent` shows the log. To update, check out the new version and run
+`docker compose up -d --build` again. To pair again, `connect` needs the agent stopped:
+
+```sh
+sudo docker compose stop
+sudo docker compose run --rm abb-agent abb-agent connect -a nas.example.lan -u backupuser
+sudo docker compose up -d
+```
+
+The agent works with the host's mounts, so the ABB console shows the same volumes as on the host. A
+compose file or an image of your own needs `/proc:/host/proc:ro` and `ABB_AGENT_CONTAINER=1` for
+that. Without them the root filesystem may be called `/etc/hosts`, *System volume* is incomplete, no
+version is bootable, ext filesystems mounted only on the host are left out and the ABB portal cannot
+restore files onto the host. What differs from the host:
+
+- **`exclude_subvolumes`** is refused, and every backup fails until it is removed. Excluded
+  subvolumes do not exist after a restore, and a system that mounts one of them at boot (from
+  `/etc/fstab`, for example) may not start. On a host `abb-agent-fixup.service` prevents that: it
+  recreates them, empty, early at boot. With the container nothing is installed on the host, so
+  nothing would recreate them.
+- **Hooks**, `only_if` and the console's scripts run in the container, with the programs of its
+  image. To run the host's, add `pid: host` to the service in `compose.yaml` and call them through
+  `nsenter`. For example, to make a snapper snapshot of the host before each backup (`-c root` is
+  snapper's configuration for `/`):
+
+  ```toml
+  [hooks]
+  on_start = "nsenter -t 1 -m -u -i -n -p -- snapper -c root create -c number -d 'ABB backup' -u abb=yes"
+  ```
+
 ### Verifying a release
 
 Tags and release files are signed with the release key
