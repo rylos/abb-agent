@@ -1,0 +1,21 @@
+# docker compose up -d --build
+# docker exec -it abb-agent abb-agent connect -a <nas> -u <dsm user>
+#
+# The settings (/etc/abb-agent.toml, optional) and the state (/var/lib/abb-agent) are on the host.
+# To pair again, stop the service and use `docker compose run --rm abb-agent abb-agent connect …`.
+name: abb-agent
+
+services:
+  abb-agent:
+    container_name: abb-agent
+    image: abb-agent
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    privileged: true
+    pid: host
+    cgroup: host # or /sys/fs/cgroup differs in the mount table
+    network_mode: host
+    uts: host
+    restart: unless-stopped
+    stop_grace_period: 15m

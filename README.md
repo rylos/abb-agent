@@ -204,6 +204,17 @@ sudo install -Dm644 packaging/systemd/abb-agent.tmpfiles /usr/lib/tmpfiles.d/abb
 sudo install -Dm644 packaging/abb-agent.toml /etc/abb-agent.toml
 ```
 
+### Docker or Podman
+
+[`packaging/docker`](packaging/docker) has an example that runs the agent from a container, without
+installing it on the host. It works in the host's mount namespace, so settings, state and hooks are
+as described here. Run the agent's commands with `docker exec abb-agent` before them, and use
+`docker` instead of `systemctl` and `journalctl`.
+
+`abb-agent-fixup` is not there: if `/etc/fstab` mounts a subvolume that you exclude, add `nofail` to
+its line, or a restored system stops at boot. Once it is up, run
+`docker exec abb-agent abb-agent restore-fixup` and mount the subvolume.
+
 ### Verifying a release
 
 Tags and release files are signed with the release key
