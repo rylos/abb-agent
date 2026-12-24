@@ -77,3 +77,20 @@
 #   on_finish = "curl -fsS -m 10 --retry 5 -o /dev/null https://hc-ping.com/<uuid>/$ABB_EXIT"
 # on_start = ""
 # on_finish = ""
+
+[raw]
+# Partitions that the agent does not read (LUKS, LVM, XFS…) and would leave out, copied byte for
+# byte instead and restored as they were; a LUKS partition stays encrypted. Name them by a stable
+# path (`ls -l /dev/disk/by-partuuid`). Every backup reads the whole partition and sends the MiBs
+# that changed. The task's source type must be "Entire device". See the README first.
+#
+# Copied while the system uses them. This is NOT a point in time, and the agent cannot verify it:
+# files written during the copy may be damaged in the backup. Back up while the machine is idle.
+# Example: in_use = ["/dev/disk/by-partuuid/0b1c2d3e-…"]
+# in_use = []
+# Copied from a point-in-time device instead, which the on_start command above makes and the
+# on_finish one removes: partition = device. The device must hold the whole partition; for LUKS,
+# it may leave out the header. The backup fails if on_start fails, or if the device is missing,
+# looks more than 30 minutes old, or does not show that partition's data.
+# Example: snapshots = { "/dev/disk/by-partuuid/0b1c2d3e-…" = "/dev/mapper/snapshot" }
+# snapshots = {}

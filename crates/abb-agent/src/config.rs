@@ -19,6 +19,7 @@ pub struct Config {
     pub performance: Performance,
     pub hooks: Hooks,
     pub agent: Agent,
+    pub raw: Raw,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -87,6 +88,17 @@ pub struct Hooks {
     pub on_finish: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Raw {
+    /// Partitions the agent does not read (LUKS, LVM…) to copy as they are, even while in use,
+    /// instead of leaving them out: paths such as /dev/disk/by-partuuid/…. Not a point in time.
+    pub in_use: Vec<String>,
+    /// The same, read from a point-in-time device that `hooks.on_start` makes: partition →
+    /// device. Used for a partition also listed in `in_use`.
+    pub snapshots: std::collections::BTreeMap<String, String>,
+}
+
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
 pub fn path() -> String {
@@ -141,5 +153,13 @@ mod tests {
         // Without the section line, the error says where it belongs.
         let e = toml::from_str::<Config>("on_boot = false").unwrap_err().to_string();
         assert!(misplaced(&e).contains("[schedule]"), "{e}");
+    }
+
+    #[test]
+    fn raw_section_as_shipped() {
+        let shipped = include_str!("../../../packaging/abb-agent.toml");
+        let edited = shipped.replace("# in_use = []", "in_use = [\"/dev/disk/by-partuuid/x\"]").replace("# snapshots = {}", "snapshots = { \"/dev/a\" = \"/dev/b\" }");
+        let raw = toml::from_str::<Config>(&edited).unwrap().raw;
+        assert_eq!((raw.in_use.len(), raw.snapshots["/dev/a"].as_str()), (1, "/dev/b"));
     }
 }

@@ -10,6 +10,7 @@ mod fixup;
 mod hooks;
 mod host;
 mod nodes;
+mod raw;
 mod scheduler;
 mod scripts;
 mod session;

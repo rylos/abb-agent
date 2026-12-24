@@ -3,6 +3,7 @@
 
 use crate::disk::{self, Disk, Fs, Partition};
 use crate::host::now;
+use crate::raw;
 use crate::session::{RunningTask, Session, get_int};
 use crate::control;
 use crate::scripts::{self, Hook};
@@ -174,7 +175,7 @@ fn plan(d: &Disk, volumes: &mut Vec<Partition>, sel: &Selection) -> Vec<Interval
 /// Why a partition that would be copied cannot be read consistently, if it cannot: an unknown
 /// filesystem someone may be writing to, or an ext held by the kernel but not mounted here (it
 /// cannot be frozen).
-fn unreadable(p: &Partition) -> Option<&'static str> {
+pub fn unreadable(p: &Partition) -> Option<&'static str> {
     match p.fs {
         Fs::None if p.in_use() => Some("unknown filesystem in use (mounted read-write, or held by the kernel)"),
         Fs::Ext(_) if p.mount_path.is_empty() && p.busy => Some("in use but not mounted here: it cannot be frozen"),
@@ -357,7 +358,7 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
                     "file_system": p.map(|p| p.fs.name().to_string()).unwrap_or_default(),
                     "is_primary_partition": false,
                     "is_system": p.is_some(),
-                    "is_system_drive": p.is_some_and(|p| p.mount_path == "/"),
+                    "is_system_drive": p.is_some_and(raw::holds_system),
                     "mount_path": p.map(|p| p.mount_path.clone()).unwrap_or_default(),
                     "path": path,
                     "snapshot_id": snapshot_id,
@@ -376,6 +377,7 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
             "need_upload": true,
         }));
     }
+    raw::withhold(&mut mount_map, disks);
     json!({
         "agent_version": abb_proto::transport::agent_build(),
         "device_spec": {
@@ -588,6 +590,14 @@ fn previous_digests(volume_parts: &[Partition], tables: &mut [Table], base_versi
     out.iter().any(Option::is_some).then_some(out)
 }
 
+/// The base of a backup with no volumes but a partition copied raw by `[raw]`: the digests of its
+/// pieces in the previous version are enough for an incremental. Any other backup without
+/// volumes is a full one.
+fn raw_base(disks: &[(Disk, Vec<Interval>)], volume_parts: &[Partition], raws: &stream::RawTables) -> Option<Vec<Option<Digests>>> {
+    let known = disks.iter().zip(&raws.prev).any(|((_, iv), prev)| !prev.is_empty() && iv.iter().any(raw::requested));
+    (volume_parts.is_empty() && known).then(Vec::new)
+}
+
 /// Who started the backup.
 pub enum Trigger {
     /// The server queued a running task (e.g. "Back up now" from the console).
@@ -672,6 +682,7 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
     let mut volume_parts = Vec::new();
     let mut missed = false;
     let mut skipped = Vec::new();
+    let mut scanned = Vec::new();
     for n in names {
         let d = match disk::scan(&n) {
             Ok(d) => d,
@@ -687,7 +698,9 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
             Err(e) => return Err(Error::Protocol(format!("{n}: {e}"))),
         };
         let mut parts = Vec::new();
-        let iv = plan(&d, &mut parts, sel);
+        let mut iv = plan(&d, &mut parts, sel);
+        missed |= raw::apply(&mut iv);
+        scanned.push(d.clone());
         for p in unsupported(&d, &iv) {
             let why = unreadable(p).map_or_else(|| format!("{} not supported", p.fs.name()), str::to_string);
             eprintln!("{}: left out ({why}): partial backup", alias(p));
@@ -719,9 +732,14 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
             }
         }
     }
+    for e in raw::missing(&scanned) {
+        eprintln!("{e}: listed in [raw]: no such partition on the disks to back up");
+        missed = true;
+    }
     if disks.is_empty() {
         return Err(Error::Protocol("nothing to back up".into()));
     }
+    raw::mark_system(&mut disks);
     let mut only: Vec<Disk> = disks.iter().map(|(d, _)| d.clone()).collect();
     crate::state::image_names(&mut only);
     for ((d, _), named) in disks.iter_mut().zip(only) {
@@ -817,8 +835,8 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
     )?;
     let base_version_id = get_int(&base, "base_version_id")?;
     let mut tables = tables(&sess.state.ds_id, &task.uuid, &disks, &volume_parts);
-    let prev = previous_digests(&volume_parts, &mut tables, base_version_id);
     let raws = stream::RawTables::load(&disks, base_version_id, &format!("{}/{}", sess.state.ds_id, task.uuid));
+    let prev = previous_digests(&volume_parts, &mut tables, base_version_id).or_else(|| raw_base(&disks, &volume_parts, &raws));
     let is_cbt = prev.is_some() as u64;
     let (rt, upd) = match trigger {
         Trigger::Server(rt) => {
@@ -985,9 +1003,13 @@ fn run_inner(
     let sess = job.sess;
     job.log(c, LOG_DEVICE_INFO, None);
     scripts::run(job, c, &task.scripts, Hook::Pre, version_id)?;
+    // Before the volumes are prepared, which can take long: the snapshots of `[raw]` are new now.
+    let devs = raw::open(disks);
     let t = Instant::now();
     let volumes = {
         let c = &mut *c;
+        // Nothing to prepare if the disks cannot be read.
+        let volume_parts = if devs.is_ok() { volume_parts } else { &[] };
         prepare_volumes(volume_parts, &job.run_name, |p, done| {
             if !done {
                 crate::ui::busy(&format!("{}: snapshot and changed blocks", alias(p)));
@@ -1002,6 +1024,7 @@ fn run_inner(
     }
     // The post script runs right after the snapshots, whether they succeeded or not.
     let post = scripts::run(job, c, &task.scripts, Hook::Post, version_id);
+    let devs = devs?;
     let mut volumes = volumes?;
     if let Err(e) = post {
         volumes.into_iter().for_each(Vol::cleanup);
@@ -1045,7 +1068,10 @@ fn run_inner(
             }
         }
         if prev.is_some() {
-            stream::settle_raw(&mut plans, disks, raws)?;
+            if disks.iter().any(|(_, iv)| iv.iter().any(raw::requested)) {
+                crate::ui::busy("reading the partitions copied raw, to find what changed");
+            }
+            stream::settle_raw(&mut plans, &devs, raws, control::should_stop)?;
         }
         let transfer: Vec<u64> = plans
             .iter()
@@ -1070,7 +1096,7 @@ fn run_inner(
         )?;
         job.log(c, LOG_UPLOAD_SPEC_DONE, None);
 
-        stream::upload(job, c, disks, &plans, &volumes, prev, snapshot_time, (task.compression, task.encryption), raws)?;
+        stream::upload(job, c, disks, &devs, &plans, &volumes, prev, snapshot_time, (task.compression, task.encryption), raws)?;
         let mut consistent = true;
         for ((d, p), h) in live.iter().zip(before) {
             if partition_digest(d, p)? != h {
@@ -1118,19 +1144,24 @@ pub fn bench(names: Vec<String>, limit: Option<u64>, image: Option<&str>) -> Res
     let mut volume_parts = Vec::new();
     for n in names {
         let d = disk::scan(&n)?;
-        let iv = plan(&d, &mut volume_parts, &Selection::WholeDevice);
+        let mut iv = plan(&d, &mut volume_parts, &Selection::WholeDevice);
+        raw::apply(&mut iv);
         disks.push((d, iv));
+    }
+    for e in raw::missing(&disks.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>()) {
+        eprintln!("{e}: listed in [raw]: not on these disks");
     }
     for (d, iv) in &disks {
         for p in unsupported(d, iv) {
             eprintln!("{}: excluded ({})", alias(p), p.fs.name());
         }
     }
+    let devs = raw::open(&disks)?;
     let t = Instant::now();
     let volumes = prepare_volumes(&volume_parts, &format!("abb-bench-{}", now()), |_, _| {})?;
     eprintln!("preparation and digests: {:.1}s ({} workers)", t.elapsed().as_secs_f64(), stream::workers());
     let t = Instant::now();
-    let result = stream::bench(&disks, &volumes, limit, image);
+    let result = stream::bench(&disks, &devs, &volumes, limit, image);
     volumes.into_iter().for_each(Vol::cleanup);
     let (raw, packed) = result?;
     let s = t.elapsed().as_secs_f64();
@@ -1187,6 +1218,48 @@ mod tests {
         ntfs.read_only = true;
         let d = disk("zzsda", vec![esp, ntfs, ext]);
         assert_eq!(sources(&d)[1], Source::Raw);
+    }
+
+    #[test]
+    fn incremental_without_volumes_only_with_a_partition_of_raw() {
+        let raws = |digests: &[(u64, u64)]| {
+            let mut r = stream::RawTables::default();
+            r.prev = vec![digests.iter().copied().collect()];
+            r
+        };
+        let with = |fs: Fs, source: Source| {
+            let p = part("zzsda1", 1, 1 << 20, fs, "");
+            let iv = vec![Interval { start: p.offset, end: p.offset + p.length, kind: 2, part: Some(p.clone()), source }];
+            vec![(disk("zzsda", vec![p]), iv)]
+        };
+        let luks = with(Fs::Luks, Source::Raw);
+        assert!(previous_digests(&[], &mut [], 7).is_none());
+        assert!(raw_base(&luks, &[], &raws(&[(0, 5)])).is_some_and(|b| b.is_empty()));
+        // No digests of the base version, the partition left out, an ESP alone, or a volume
+        // that has no base: a full backup, as without `[raw]`.
+        assert!(raw_base(&luks, &[], &raws(&[])).is_none());
+        assert!(raw_base(&with(Fs::Luks, Source::Excluded(Skip::Unsupported)), &[], &raws(&[(0, 5)])).is_none());
+        assert!(raw_base(&with(Fs::Vfat, Source::Raw), &[], &raws(&[(0, 5)])).is_none());
+        assert!(raw_base(&luks, &[part("zzsda2", 2, 2 << 30, Fs::Ext(4), "u")], &raws(&[(0, 5)])).is_none());
+    }
+
+    #[test]
+    fn a_version_whose_root_is_copied_raw_is_bootable() {
+        let esp = Partition { type_guid: disk::GUID_ESP.into(), ..part("zzsda1", 1, 1 << 20, Fs::Vfat, "AB-CD") };
+        let luks = part("zzsda2", 2, 2 << 30, Fs::Luks, "");
+        let bootable = |luks: &Partition, source: Source| {
+            let iv = |p: &Partition, source| Interval { start: p.offset, end: p.offset + p.length, kind: 2, part: Some(p.clone()), source };
+            is_bootable(&[(disk("zzsda", vec![esp.clone(), luks.clone()]), vec![iv(&esp, Source::Raw), iv(luks, source)])])
+        };
+        assert!(!bootable(&luks, Source::Raw));
+        let root = Partition { mounts: vec!["/".into()], ..luks.clone() };
+        assert!(bootable(&root, Source::Raw));
+        assert!(!bootable(&root, Source::Excluded(Skip::Unsupported)));
+        // /boot in another partition of the kind, which is left out.
+        let boot = Partition { mounts: vec!["/boot".into()], ..part("zzsda3", 3, 3 << 30, Fs::Luks, "") };
+        let iv = |p: &Partition, source| Interval { start: p.offset, end: p.offset + p.length, kind: 2, part: Some(p.clone()), source };
+        let with = |source| is_bootable(&[(disk("zzsda", vec![root.clone(), boot.clone()]), vec![iv(&root, Source::Raw), iv(&boot, source)])]);
+        assert!(with(Source::Raw) && !with(Source::Excluded(Skip::Unsupported)));
     }
 
     #[test]
