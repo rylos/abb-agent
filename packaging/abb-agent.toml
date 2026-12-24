@@ -50,20 +50,13 @@
 # Example: exclude_subvolumes = ["@games", "btrbk_snapshots/@games.*"]
 # exclude_subvolumes = []
 # After each upload the NAS mounts the volumes to check the new version, and fails it when it
-# cannot read one. Its kernel decides which btrfs checksums it reads: only crc32c before Linux
-# 5.5 (most DSM models run 4.4 or 3.10), every one on 5.10 (a few recent models). For a mounted
-# btrfs volume whose checksum is not crc32c:
-#   "auto"    find out with a test: the first incremental backup in which each such volume has
-#             a base gives them to the NAS, which fails that version (with its failure
-#             notification) if it cannot read them; until then, and from then on on such a NAS,
-#             they are left out as with "crc32c". The answer is kept for the NAS. The NAS
-#             gives no base after a failed version, so the backup after a failed test is a
-#             full one.
-#   "crc32c"  never give them to the NAS (no test): they are stored in the disk image, but the
-#             NAS does not check them, and their files cannot be browsed or restored from the
+# cannot read one. Before Linux 5.5 (most DSM models run 4.4 or 3.10) it reads btrfs only with
+# crc32c checksums.
+#   "crc32c"  mounted btrfs volumes with another checksum are left out of that check: they are
+#             stored in the disk image, but their files cannot be browsed or restored from the
 #             portal.
-#   "all"     always give them to the NAS (no test), for a NAS on Linux 5.5 or later.
-# nas_checksums = "auto"
+#   "all"     the NAS checks them too: only if it runs Linux 5.5 or later (`uname -r`).
+# nas_checksums = "crc32c"
 
 [ext]
 # ext2/3/4 filesystems mounted read-write (the root filesystem too) are frozen for an instant

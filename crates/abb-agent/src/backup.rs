@@ -1,7 +1,7 @@
 //! Running a backup: disks and volumes, device spec, start and completion on the server;
 //! the block stream is in `stream.rs`.
 
-use crate::checksums::{self, Plan};
+use crate::config::NasChecksums;
 use crate::disk::{self, Disk, Fs, Partition};
 use crate::host::now;
 use crate::session::{RunningTask, Session, get_int};
@@ -223,15 +223,10 @@ fn is_bootable(disks: &[(Disk, Vec<Interval>)]) -> bool {
         })
 }
 
-/// A mounted btrfs volume whose checksum is not crc32c: the NAS, which mounts the volumes mounted
-/// here to check each version, may not read it (`checksums.rs`).
+/// A mounted btrfs volume whose checksum is not crc32c. The NAS mounts the volumes mounted here to
+/// check each version, and before Linux 5.5 (most DSM models) it cannot read such a one.
 fn other_checksum(p: &Partition, csum: CsumType) -> bool {
     csum != CsumType::Crc32c && !p.mount_path.is_empty()
-}
-
-/// Whether each of these volumes (indexes into the volume list) has a base in this backup.
-fn based(volumes: &[usize], prev: Option<&[Option<Digests>]>) -> bool {
-    prev.is_some_and(|d| volumes.iter().all(|&i| d[i].is_some()))
 }
 
 /// Excluded volumes that contain data ("partial" backup); swap does not count.
@@ -1069,36 +1064,22 @@ fn run_inner(
             .collect();
         let to_read: u64 = transfer.iter().sum();
         crate::ui::step(crate::ui::Mark::Ok, &format!("{} to read{}", crate::ui::size(to_read), if prev.is_some() { " (blocks changed since the base version)" } else { "" }));
-        // The NAS mounts the volumes listed in the spec to check the version: a mounted btrfs
-        // volume with a checksum other than crc32c is listed only if it reads it (checksums.rs).
-        let others: Vec<(usize, &Partition, CsumType)> = volume_parts
-            .iter()
-            .zip(&volumes)
-            .enumerate()
-            .filter_map(|(i, (p, v))| match v {
-                Vol::Btrfs { prep, .. } if other_checksum(p, prep.fs.sb.csum_type) => Some((i, p, prep.fs.sb.csum_type)),
-                _ => None,
-            })
-            .collect();
         let mut unmountable = Vec::new();
-        let mut given = false;
-        if !others.is_empty() {
-            // A test that fails costs the upload: only when each of them has a base.
-            let indexes: Vec<usize> = others.iter().map(|&(i, ..)| i).collect();
-            let plan = checksums::decide(sess, c, based(&indexes, prev), now());
-            let (long, short) = checksums::describe(plan, &checksums::Known::load());
-            let mut csums: Vec<&str> = others.iter().map(|&(.., cs)| cs.name()).collect();
-            csums.sort_unstable();
-            csums.dedup();
-            let names: Vec<String> = others.iter().map(|&(_, p, _)| alias(p)).collect();
-            let what = format!("{}: btrfs with {} checksums", names.join(", "), csums.join(" and "));
-            eprintln!("{what}, {long}");
-            if plan != Plan::Give {
-                crate::ui::step(crate::ui::Mark::Warn, &format!("{what}: {short}"));
-            }
-            given = matches!(plan, Plan::Give | Plan::Test);
-            if !given {
-                unmountable = others.iter().map(|&(_, p, _)| p.name.as_str()).collect();
+        if crate::config::get().btrfs.nas_checksums == NasChecksums::Crc32c {
+            for (p, v) in volume_parts.iter().zip(&volumes) {
+                let Vol::Btrfs { prep, .. } = v else { continue };
+                let csum = prep.fs.sb.csum_type;
+                if !other_checksum(p, csum) {
+                    continue;
+                }
+                let what = format!("{}: btrfs with {} checksums", alias(p), csum.name());
+                eprintln!(
+                    "{what}, which a NAS on Linux older than 5.5 cannot read: stored in the image, but left out of the NAS's check, \
+                     and its files cannot be browsed or restored from the portal. If `uname -r` on the NAS shows 5.5 or later, set \
+                     nas_checksums = \"all\" in [btrfs]"
+                );
+                crate::ui::step(crate::ui::Mark::Warn, &format!("{what}: not checked by the NAS nor browsable in the portal (nas_checksums)"));
+                unmountable.push(p.name.as_str());
             }
         }
         job.log(c, LOG_UPLOAD_SPEC_START, None);
@@ -1140,10 +1121,6 @@ fn run_inner(
             && disks.iter().all(|(d, iv)| unsupported(d, iv).is_empty())
             && volumes.iter().all(|v| !v.incomplete());
         check_complete(if complete { "complete" } else { "partial" })?;
-        // Only now does the version count as a test: its upload is finished.
-        if given {
-            checksums::given(job.result_id, version_id, !complete, now());
-        }
         // The server took the version: the digests become the base for the next incremental.
         raws.save(disks, version_id);
         for ((p, v), t) in volume_parts.iter().zip(&volumes).zip(tables) {
@@ -1366,14 +1343,6 @@ mod tests {
         assert_eq!(some["device_spec"]["is_bootable"], true);
         let root = &some["device_spec"]["disk_layout"]["0"][0];
         assert_eq!((&root["mount_path"], &root["is_excluded"]), (&json!("/"), &json!(false)));
-    }
-
-    #[test]
-    fn a_test_needs_a_base_for_each_volume() {
-        let prev = [None, Some(Digests::from_table(vec![1])), Some(Digests::from_table(vec![2]))];
-        assert!(based(&[1, 2], Some(&prev)));
-        assert!(!based(&[0, 2], Some(&prev)));
-        assert!(!based(&[1], None));
     }
 
     #[test]

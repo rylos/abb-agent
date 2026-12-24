@@ -267,7 +267,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
 | `server certificate changed: <new> instead of <old>` | the NAS presents a certificate with another key (a new certificate, or another machine answering at that address). Check the new fingerprint on the NAS (`abb-agent probe <server>` shows what the agent sees; on DSM, `openssl x509 -noout -fingerprint -sha256 -in /usr/local/etc/certificate/ActiveBackup/ActiveBackup/cert.pem`), then `sudo systemctl stop abb-agent`, `sudo abb-agent trust <new>` and start it again |
 | `the NAS no longer knows this device` | the device was removed in the ABB console: pair again with `abb-agent connect` |
 | backup ends with `partial` | a volume could not be backed up (unsupported filesystem…): see `journalctl -u abb-agent` |
-| `result <id> on the server: failure`, then `this version gave the NAS btrfs volumes with checksums other than crc32c, to find out whether it reads them`; in the ABB console the version is "damaged due to insufficient system resources" and its mount test failed | the test described in [Known limitations](#known-limitations): the NAS reads btrfs only with crc32c, and the next backup, a full one, leaves such volumes out of its check. If `uname -r` on the NAS shows 5.5 or later, the failure had another cause: set `nas_checksums = "all"` in `[btrfs]` of `/etc/abb-agent.toml`, restart the service and report it. `nas_checksums = "crc32c"` skips the test on other machines. To test again, delete `/var/lib/abb-agent/nas-checksums.json` while no backup runs |
+| `result <id> on the server: failure`, and in the ABB console the version is "damaged due to insufficient system resources" and its mount test failed | with `nas_checksums = "all"` in `/etc/abb-agent.toml`: the NAS cannot read a btrfs volume whose checksum is not crc32c. Remove the setting and restart the service (see [Known limitations](#known-limitations)) |
 
 Other commands:
 
@@ -425,26 +425,16 @@ Things that do not work yet, or have not been tested:
   while it is mounted read-write or held by the kernel; unmounted, it is copied as it is. MBR disks
   are not supported. btrfs quota groups are not updated for excluded subvolumes.
 - **btrfs checksums:** blake2b (`mkfs.btrfs --csum blake2`) is not supported: the backup fails
-  with `unsupported: csum_type 3 (blake2b)`. xxhash and sha256 need a NAS
-  whose kernel reads them (Linux 5.5 or later). Most DSM models run 4.4 or 3.10: there the NAS
-  cannot mount such a volume to check the version, and every backup that includes it is marked as
-  failed after the upload (#14). With sha256, the checksum tree the agent keeps
+  with `unsupported: csum_type 3 (blake2b)`. With sha256, the checksum tree the agent keeps
   in memory during a backup is eight times as large as with crc32c (about 8 MiB per GiB of data,
   more on an aged filesystem), and verifying the data sent takes more CPU.
-- **A NAS that reads btrfs only with crc32c** (a kernel older than 5.5: most DSM models run 4.4 or
-  3.10, a few recent ones 5.10) fails every version that gives it a btrfs volume with another
-  checksum: after each upload it mounts the volumes mounted on the machine to check the version.
-  The agent cannot ask for the NAS's kernel, so it finds out with a test: the first incremental
-  backup in which each such volume has a base gives them to the NAS, which fails that version
-  (with its failure notification) if it cannot read them. Until there is an answer, and from then
-  on on such a NAS, versions leave these volumes out of its check: they are still stored in the
-  disk image, but their files cannot be browsed or restored from the portal, and Synology's
-  recovery media, which takes its system volumes from the volumes given to the NAS, may not offer
-  them (`abb-restore` reads the partition layout). The test is repeated when the NAS's verdict
-  says nothing or a later version that gave them fails; the answer is kept for the NAS the
-  machine is paired with. `nas_checksums` in `[btrfs]` skips the test: `"crc32c"` never gives
-  such volumes to the NAS, `"all"` always does, for a NAS on Linux 5.5 or later. The NAS gives no
-  base after a failed version, so the backup after a failed test is a full one.
+- **btrfs with xxhash or sha256 on most NASes:** after each upload the NAS mounts the volumes to
+  check the version, and fails it if it cannot. Before Linux 5.5 (most DSM models run 4.4 or 3.10, a
+  few recent ones 5.10) it reads btrfs only with crc32c. By default these volumes are therefore left
+  out of its check: they are stored in the disk image and *Entire device* restores work, but their
+  files cannot be browsed or restored from the portal, and the other modes of Synology's recovery
+  media may not offer them (`abb-restore` does). If `uname -r` on the NAS shows 5.5 or later, set
+  `nas_checksums = "all"` in `[btrfs]`.
 - **Excluded btrfs subvolumes** are left out by editing their parent directory in the image. When
   that directory shares its metadata with snapshots of other tools (snapper or btrbk snapshots of
   the parent subvolume), editing it would change those snapshots too: the exclusion is then given
