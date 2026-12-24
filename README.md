@@ -164,7 +164,35 @@ It contains `abb-agent`, `abb-restore` and the systemd units. Nothing runs until
 (see [Usage](#usage)). To build it yourself, use `packaging/arch/abb-agent` (release) or
 `packaging/arch/abb-agent-git` (latest commit) with `makepkg -si`.
 
+### Debian, Ubuntu and derivatives
+
+Download the `.deb` from the [latest release](https://github.com/rylos/abb-agent/releases/latest)
+(x86_64, from 0.2.26 on) and install it:
+
+```sh
+sudo apt install ./abb-agent_<version>_amd64.deb
+```
+
+Its binaries are static, so it does not depend on the version of the distribution. Nothing runs
+until you set it up (see [Usage](#usage)). There is no apt repository: to update, install the
+package of the new release the same way, then `sudo systemctl restart abb-agent`.
+
 ### Other distributions
+
+`abb-agent-<version>-x86_64-static.tar.gz` in each release (from 0.2.26 on) has the same static binaries, the
+systemd units and the configuration. In the extracted folder:
+
+```sh
+sudo install -Dm755 abb-agent abb-restore -t /usr/bin
+sudo install -Dm644 abb-agent.service abb-agent-fixup.service -t /usr/lib/systemd/system
+sudo install -Dm644 abb-agent.tmpfiles /usr/lib/tmpfiles.d/abb-agent.conf
+sudo install -Dm644 abb-agent.toml /etc/abb-agent.toml   # not when updating: it is your configuration
+sudo systemctl daemon-reload
+sudo systemd-tmpfiles --create abb-agent.conf
+```
+
+The static binaries ask only the DNS and `/etc/hosts` for the NAS's name: use its address if it is
+known by a `.local` name.
 
 From source (Rust 1.88 or newer):
 
@@ -352,7 +380,8 @@ Synology's own recovery media works too: the agent reports the device so that it
 
 The server renews the device token when a machine is restored: run
 `sudo abb-agent connect -a <nas> -u <user>` once on the restored system, and the device carries
-on with its task and versions.
+on with its task and versions. Where the hardware UUID cannot be read (some virtual machines), it
+asks whether this is the machine that was paired; without a terminal, `--same-machine` says so.
 
 The agent removes, on its first start, the temporary snapshots that were part of the image.
 Excluded subvolumes are gone in the restored system; `abb-agent-fixup` recreates them empty early
@@ -396,9 +425,10 @@ Things that do not work yet, or have not been tested:
   while it is mounted read-write or held by the kernel; unmounted, it is copied as it is. MBR disks
   are not supported. btrfs quota groups are not updated for excluded subvolumes.
 - **btrfs checksums:** blake2b (`mkfs.btrfs --csum blake2`) is not supported: the backup fails
-  with `unsupported: csum_type 3 (blake2b)`. xxhash and sha256 should work but have not been
-  verified with an ABB server; browsing or restoring files of such a volume from the portal also
-  needs the NAS to read btrfs with that checksum. With sha256, the checksum tree the agent keeps
+  with `unsupported: csum_type 3 (blake2b)`. xxhash and sha256 need a NAS
+  whose kernel reads them (Linux 5.5 or later). Most DSM models run 4.4 or 3.10: there the NAS
+  cannot mount such a volume to check the version, and every backup that includes it is marked as
+  failed after the upload (#14). With sha256, the checksum tree the agent keeps
   in memory during a backup is eight times as large as with crc32c (about 8 MiB per GiB of data,
   more on an aged filesystem), and verifying the data sent takes more CPU.
 - **A NAS that reads btrfs only with crc32c** (a kernel older than 5.5: most DSM models run 4.4 or

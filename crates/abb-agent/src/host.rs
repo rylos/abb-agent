@@ -17,12 +17,15 @@ pub struct Host {
     pub memory_size: u64,
 }
 
+/// The machine's SMBIOS UUID, in capitals. Some machines have none, and some virtual machines and
+/// containers do not show it.
+pub fn hardware_uuid() -> Option<String> {
+    fs::read_to_string("/sys/class/dmi/id/product_uuid").map(|s| s.trim().to_uppercase()).ok().filter(|s| !s.is_empty())
+}
+
 impl Host {
     pub fn detect(fallback_uuid: Option<&str>) -> Host {
-        let device_uuid = fs::read_to_string("/sys/class/dmi/id/product_uuid")
-            .map(|s| s.trim().to_uppercase())
-            .ok()
-            .filter(|s| !s.is_empty())
+        let device_uuid = hardware_uuid()
             .or_else(|| fallback_uuid.map(str::to_string))
             .unwrap_or_else(random_uuid);
         let host_name = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the release files in dist/ from the committed tree (HEAD), with their SHA-256 sums: the
-# Arch Linux package, the binaries with the units and the configuration (used by abb-agent-bin)
-# and the static abb-restore binary. Everything comes from one export of HEAD: the working tree
+# Arch Linux package, the binaries with the units and the configuration (used by abb-agent-bin),
+# the same with static binaries for any distribution, the Debian package made of those and the
+# static abb-restore binary. Everything comes from one export of HEAD: the working tree
 # must be clean, and nothing from it is used.
 #   packaging/release.sh
 set -eu
@@ -26,7 +27,7 @@ tgz() { # tgz <archive> <directory> <entry>: owner, order and times fixed
 }
 
 # The source, as GitHub serves it for the tag (git archive is reproducible), and a copy of it
-# to build the static binary from.
+# to build the static binaries from.
 git archive --format=tar.gz --prefix="abb-agent-$version/" "$commit" >"$dist/build/abb-agent-$version.tar.gz"
 mkdir -p "$dist/build/src"
 tar -xzf "$dist/build/abb-agent-$version.tar.gz" -C "$dist/build/src"
@@ -57,11 +58,18 @@ cp "$dist/build/pkg/usr/bin/abb-agent" "$dist/build/pkg/usr/bin/abb-restore" \
   "$dist/build/$bin/"
 tgz "$dist/$bin.tar.gz" "$dist/build" "$bin"
 
-# abb-restore for live systems: static, no dependencies.
+# Static binaries, no dependencies: abb-restore for live systems, and both programs for the
+# distributions whose glibc is older than the one here (Debian 12, Ubuntu 22.04).
 (cd "$src" && RUSTFLAGS="-C target-cpu=x86-64" CARGO_TARGET_DIR="$dist/build/target" \
-  cargo build --locked --release --target x86_64-unknown-linux-musl -p abb-restore)
-cp "$dist/build/target/x86_64-unknown-linux-musl/release/abb-restore" "$dist/abb-restore-$version-x86_64"
-strip "$dist/abb-restore-$version-x86_64"
+  cargo build --locked --release --target x86_64-unknown-linux-musl -p abb-agent -p abb-restore)
+static="abb-agent-$version-x86_64-static"
+cp -r "$dist/build/$bin" "$dist/build/$static"
+cp "$dist/build/target/x86_64-unknown-linux-musl/release/abb-agent" \
+  "$dist/build/target/x86_64-unknown-linux-musl/release/abb-restore" "$dist/build/$static/"
+strip "$dist/build/$static/abb-agent" "$dist/build/$static/abb-restore"
+cp "$dist/build/$static/abb-restore" "$dist/abb-restore-$version-x86_64"
+tgz "$dist/$static.tar.gz" "$dist/build" "$static"
+"$src/packaging/deb/build.sh" "$dist/build/$static" "$version" "$dist/abb-agent_${version}_amd64.deb"
 
 rm -rf "$dist/build"
 (cd "$dist" && sha256sum -- * >SHA256SUMS)

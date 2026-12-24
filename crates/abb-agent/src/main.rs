@@ -29,10 +29,12 @@ use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
-  abb-agent connect -a <server> -u <user> [-p <port>] [--otp <code>]
+  abb-agent connect -a <server> -u <user> [-p <port>] [--otp <code>] [--same-machine]
                                                          pair this computer with the ABB server
                                                          (password from ABB_PASSWORD or prompted,
-                                                         two-factor code prompted when needed)
+                                                         two-factor code prompted when needed;
+                                                         --same-machine: keep the device if the
+                                                         hardware UUID cannot be read)
   abb-agent status [-w]                                  connection and task status (-w: follow a
                                                          running backup until it ends)
   abb-agent daemon                                       service: heartbeat, events, scheduled backups
@@ -54,7 +56,7 @@ fn main() {
     let cmd = all.get(1).map_or("", String::as_str);
     // What each command accepts: flags, options with a value, at most so many other words.
     let (flags, opts, words): (&[&str], &[&str], usize) = match cmd {
-        "connect" => (&[], &["-a", "-u", "-p", "--otp"], 0),
+        "connect" => (&["--same-machine"], &["-a", "-u", "-p", "--otp"], 0),
         "status" => (&["-w", "--watch"], &[], 0),
         "backup" => (&["-v", "--verbose"], &[], 0),
         "disks" | "probe" | "trust" => (&[], &[], 1),
@@ -90,16 +92,17 @@ fn main() {
             let port = args.opt("-p").map_or(DEFAULT_PORT, |p| p.parse().unwrap_or_else(|_| usage()));
             let _instance =
                 instance_lock("the abb-agent service is running: stop it first (sudo systemctl stop abb-agent), pair, then start it again");
+            let known = known_device(host::hardware_uuid(), State::load().ok(), args.flag("--same-machine"), ask_same_machine);
             let password = std::env::var("ABB_PASSWORD").unwrap_or_else(|_| prompt_password(&user));
             let otp = args.opt("--otp");
-            let state = match session::pair(&server, port, &user, &password, otp) {
+            let state = match session::pair(&server, port, &user, &password, otp, known.as_deref()) {
                 // 0x1005: the account has two-factor authentication and no code was given.
                 Err(abb_proto::Error::Server { code: 0x1005, .. }) if otp.is_none() => {
                     eprint!("two-factor code for {user}: ");
                     let _ = std::io::stderr().flush();
                     let mut code = String::new();
                     let _ = std::io::stdin().lock().read_line(&mut code);
-                    session::pair(&server, port, &user, &password, Some(code.trim()))
+                    session::pair(&server, port, &user, &password, Some(code.trim()), known.as_deref())
                 }
                 r => r,
             }
@@ -320,6 +323,29 @@ fn prompt_password(user: &str) -> String {
         eprintln!();
     }
     line.trim_end_matches(['\n', '\r']).to_string()
+}
+
+/// The device to pair again, when the hardware does not say which machine this is: that of the state
+/// left by an earlier pairing, if this is the same machine. The state alone does not prove it: a
+/// cloned machine has it too, and two machines backing up as one device would mix their versions.
+/// The user says so (`same`, or the answer to `ask`).
+fn known_device(hardware: Option<String>, state: Option<State>, same: bool, ask: impl Fn(&State) -> bool) -> Option<String> {
+    let state = state.filter(|s| hardware.is_none() && !s.device_uuid.is_empty())?;
+    (same || ask(&state)).then_some(state.device_uuid)
+}
+
+fn ask_same_machine(state: &State) -> bool {
+    use std::io::IsTerminal;
+    eprintln!("the hardware UUID of this machine cannot be read, but it has the pairing of a device with {}", state.server);
+    if !std::io::stdin().is_terminal() {
+        eprintln!("pairing as a new device (--same-machine keeps the old one, with its task and versions)");
+        return false;
+    }
+    eprint!("is this the machine that was paired, and not a copy of it that also runs? [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 fn load() -> Session {
@@ -897,6 +923,22 @@ pub fn run_pending(sess: &Session) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_is_kept_only_if_the_user_says_it_is_the_same_machine() {
+        let state = |uuid: &str| Some(State { device_uuid: uuid.into(), ..Default::default() });
+        let hw = || Some("4C4C-HW".to_string());
+        let never = |_: &State| -> bool { panic!("asked") };
+        // The hardware says which machine it is: nothing to ask, whatever the state holds.
+        assert_eq!(known_device(hw(), state("OLD"), true, never), None);
+        // Never paired.
+        assert_eq!(known_device(None, None, true, never), None);
+        assert_eq!(known_device(None, state(""), true, never), None);
+        // Paired before.
+        assert_eq!(known_device(None, state("OLD"), true, never).as_deref(), Some("OLD"));
+        assert_eq!(known_device(None, state("OLD"), false, |_| true).as_deref(), Some("OLD"));
+        assert_eq!(known_device(None, state("OLD"), false, |_| false), None);
+    }
 
     #[test]
     fn arguments_are_checked() {

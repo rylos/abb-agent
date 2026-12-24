@@ -316,22 +316,22 @@ fn claimed(devpath: &Path) -> bool {
     }
 }
 
-/// mountinfo encodes spaces and the like as \040.
+/// mountinfo encodes spaces and the like as \040; everything else is as in the path, in UTF-8.
 fn unescape(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = Vec::new();
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' && i + 3 < b.len()
             && let Ok(n) = u8::from_str_radix(&s[i + 1..i + 4], 8) {
-                out.push(n as char);
+                out.push(n);
                 i += 4;
                 continue;
             }
-        out.push(b[i] as char);
+        out.push(b[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn scan(name: &str) -> std::io::Result<Disk> {
@@ -484,6 +484,8 @@ mod tests {
         assert_eq!(m.len(), 5);
         assert_eq!((m[0].dev.as_str(), m[0].source.as_str(), m[0].target.as_str()), ("259:2", "/dev/root", "/"));
         assert_eq!(m[4].target, "/mnt/my disk");
+        // Letters outside ASCII are not escaped.
+        assert_eq!(unescape("/mnt/m\u{fa}sica\\040nueva"), "/mnt/m\u{fa}sica nueva");
         // ext4 mounted from /dev/root: found by its number.
         let root = mounts_of(&m, "259:2", Path::new("/dev/zznvme0n1p2"));
         assert_eq!(root.iter().map(|m| m.target.as_str()).collect::<Vec<_>>(), ["/"]);

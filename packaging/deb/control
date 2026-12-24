@@ -1,0 +1,15 @@
+Package: abb-agent
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Marco Ziliani <508111+rylos@users.noreply.github.com>
+Installed-Size: @SIZE@
+Suggests: btrfs-progs
+Section: admin
+Priority: optional
+Homepage: https://github.com/rylos/abb-agent
+Description: backup agent for Synology Active Backup for Business
+ Replacement for the Linux agent of Synology Active Backup for Business: any
+ distribution and kernel, no kernel module, btrfs and ext4, incremental image
+ backups of the whole machine. Includes abb-restore for bare-metal restores.
+ .
+ Not affiliated with Synology Inc.
