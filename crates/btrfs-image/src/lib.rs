@@ -393,7 +393,8 @@ mod tests {
     }
 
     /// The checksum types supported, by their mkfs.btrfs --csum name.
-    pub(crate) const CSUMS: [(&str, CsumType); 3] = [("crc32c", CsumType::Crc32c), ("xxhash", CsumType::Xxhash64), ("sha256", CsumType::Sha256)];
+    pub(crate) const CSUMS: [(&str, CsumType); 4] =
+        [("crc32c", CsumType::Crc32c), ("xxhash", CsumType::Xxhash64), ("sha256", CsumType::Sha256), ("blake2", CsumType::Blake2b)];
 
     /// A btrfs made by mkfs.btrfs in a temporary file (None if mkfs.btrfs is missing).
     pub(crate) fn mkfs(name: &str, args: &[&str]) -> Option<std::path::PathBuf> {
@@ -428,13 +429,6 @@ mod tests {
                 n[o] ^= 1;
                 let r = fs.verify_node(fs.sb.root, 0, &n);
                 assert!(matches!(r, Err(Error::Changed { ref reason, .. }) if reason == "bad checksum"), "{csum} byte {o}: {r:?}");
-            }
-            let _ = std::fs::remove_dir_all(img.parent().unwrap());
-        }
-        if let Some(img) = mkfs("nodes-blake2", &["--csum", "blake2"]) {
-            match Filesystem::open(&img).err() {
-                Some(Error::Unsupported(e)) => assert!(e.contains("blake2b"), "{e}"),
-                e => panic!("blake2: {e:?}"),
             }
             let _ = std::fs::remove_dir_all(img.parent().unwrap());
         }

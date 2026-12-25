@@ -23,7 +23,7 @@ no kernel module and no Synology binaries.
 
 | filesystem | backup | incremental | notes |
 |---|---|---|---|
-| **btrfs** | ✅ | ✅ | single device, any subvolume layout (`@`, `@home`, snapper, btrbk…), crc32c, xxhash or sha256 checksums |
+| **btrfs** | ✅ | ✅ | single device, any subvolume layout (`@`, `@home`, snapper, btrbk…), crc32c, xxhash, sha256 or blake2b checksums |
 | **ext4** | ✅ | ✅ | mounted read-write too, the root filesystem included: frozen for an instant to capture the metadata |
 | **ext3**, **ext2** | ✅ | ✅ | as ext4 |
 | vfat (EFI system partition), BIOS boot | ✅ | ✅ | copied as they are; a mounted ESP that changes while read makes the backup partial |
@@ -424,17 +424,16 @@ Things that do not work yet, or have not been tested:
   is reported as partial). So is any other filesystem the agent does not read (NTFS, f2fs, exFAT…)
   while it is mounted read-write or held by the kernel; unmounted, it is copied as it is. MBR disks
   are not supported. btrfs quota groups are not updated for excluded subvolumes.
-- **btrfs checksums:** blake2b (`mkfs.btrfs --csum blake2`) is not supported: the backup fails
-  with `unsupported: csum_type 3 (blake2b)`. With sha256, the checksum tree the agent keeps
-  in memory during a backup is eight times as large as with crc32c (about 8 MiB per GiB of data,
+- **btrfs checksums:** with sha256 or blake2b, the checksum tree the agent keeps in memory during
+  a backup is eight times as large as with crc32c (about 8 MiB per GiB of data,
   more on an aged filesystem), and verifying the data sent takes more CPU.
-- **btrfs with xxhash or sha256 on most NASes:** after each upload the NAS mounts the volumes to
+- **btrfs with xxhash, sha256 or blake2b on most NASes:** after each upload the NAS mounts the volumes to
   check the version, and fails it if it cannot. Before Linux 5.5 (most DSM models run 4.4 or 3.10, a
   few recent ones 5.10) it reads btrfs only with crc32c. By default these volumes are therefore left
   out of its check: they are stored in the disk image and *Entire device* restores work, but their
   files cannot be browsed or restored from the portal, and the other modes of Synology's recovery
   media may not offer them (`abb-restore` does). If `uname -r` on the NAS shows 5.5 or later, set
-  `nas_checksums = "all"` in `[btrfs]`.
+  `nas_checksums = "all"` in `[btrfs]`. blake2b has not been tried with an ABB server yet.
 - **Excluded btrfs subvolumes** are left out by editing their parent directory in the image. When
   that directory shares its metadata with snapshots of other tools (snapper or btrbk snapshots of
   the parent subvolume), editing it would change those snapshots too: the exclusion is then given

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Consistency test of btrfs-imagetest on a scratch btrfs in a loop device.
 # Usage: sudo tests/coherence.sh <work dir> [pause_ms]
-# A checksum type other than crc32c: sudo BTRFS_CSUM=sha256 tests/coherence.sh … (or xxhash).
+# A checksum type other than crc32c: sudo BTRFS_CSUM=sha256 tests/coherence.sh … (or xxhash, blake2).
 # Result: btrfs check on the image, scrub (checksums of all blocks) and sha256 comparison
 # of the snapshot contents between the original filesystem and the image.
 set -euo pipefail
