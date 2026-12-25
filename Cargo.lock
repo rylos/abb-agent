@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abb-agent"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "abb-proto",
  "btrfs-image",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "abb-proto"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "rustls",
  "sha2",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "abb-restore"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "abb-proto",
  "btrfs-image",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "btrfs-image"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "blake2",
  "crc32c",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "ext-image"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "btrfs-image",
 ]
