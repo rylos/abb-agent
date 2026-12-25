@@ -11,6 +11,10 @@ backups of machines whose root filesystem is **btrfs**, and also of ext2/3/4 vol
 unmodified ABB server: the device shows up in the ABB console like any other physical
 server, backups are versioned, deduplicated and restorable with Synology's tools.
 
+It comes with **`abb-restore`**, its own bare-metal restore: one static binary that runs from any
+Linux live USB and does more than Synology's recovery media
+([comparison](#abb-restore-or-synologys-recovery-media)).
+
 Written in **Rust**: one self-contained binary, memory-safe by design. It needs
 no kernel module and no Synology binaries.
 
@@ -374,7 +378,21 @@ abb-restore run      -a nas.example.lan -u backupuser -t 2 --device --map sda=nv
 abb-restore run      -a nas.example.lan -u backupuser -t 2 --device --exclude-subvolume @games --yes
 ```
 
+### abb-restore or Synology's recovery media?
+
 Synology's own recovery media works too: the agent reports the device so that it is listed there.
+For machines backed up with abb-agent, `abb-restore` is the better choice:
+
+| | abb-restore | Synology's recovery media |
+|---|---|---|
+| runs from | any Linux live system: a 3 MB file to copy | its own boot image, about 340 MB |
+| onto a bigger disk | moves the backup GPT to the end; can grow the last partition and its filesystem | leaves the backup GPT where it was, and the new space unused |
+| btrfs subvolumes | can be left out, and are not downloaded | always the whole volume |
+| volumes onto an empty disk | partitions keep their type, name and PARTUUID | new partitions, with a generic type, no name and a new PARTUUID |
+| scripts | `list`, `versions` and `run` commands | graphical wizard only |
+| initramfs after a restore onto different hardware | not regenerated | regenerated, where it finds the system: not with the root in a btrfs subvolume such as `@` |
+
+The right-hand column is what we saw with the media of ABB 3.2.1; later ones may differ.
 
 ### After a restore
 
