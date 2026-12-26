@@ -131,6 +131,22 @@ impl UsedMap {
         self.excluded_data = data.to_vec();
     }
 
+    /// Leaves out the data `extents` of active swapfiles (logical addresses), keeping only the
+    /// swap `headers`: (extent, offset in it, length).
+    pub fn leave_out_swap(&mut self, extents: &std::collections::HashSet<u64>, headers: &[(u64, u64, u64)]) {
+        self.ranges.retain_mut(|r| {
+            if r.kind != Kind::Data || !extents.contains(&r.logical) {
+                return true;
+            }
+            let Some(&(_, offset, len)) = headers.iter().find(|h| h.0 == r.logical) else { return false };
+            r.physical += offset;
+            r.logical += offset;
+            r.len = len;
+            true
+        });
+        self.stats.physical_bytes = self.ranges.iter().map(|r| r.len).sum();
+    }
+
     /// Bitmap of `block`-byte blocks: true if the block contains at least one used byte.
     pub fn bitmap(&self, device_size: u64, block: u64) -> Vec<bool> {
         let mut bits = vec![false; device_size.div_ceil(block) as usize];

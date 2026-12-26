@@ -412,6 +412,9 @@ restore is a full one.
 1. **Snapshot.** For each btrfs volume the agent creates a read-only snapshot of every subvolume
    under `/.abb-snapshots/<run>` on the top-level subvolume. It then reads the superblock of the
    transaction that committed them.
+   A subvolume with an active swapfile cannot be snapshotted: the contents of the swapfile are
+   left out (only its header is kept, so it can be activated after a restore), and the backup is
+   partial only if that subvolume holds other files.
 2. **Capture.** Blocks that the snapshots do not pin, such as the global trees, the subvolume
    roots and what was written between snapshots, are read and verified right away and kept in
    memory.
