@@ -72,7 +72,7 @@ pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable
         }
         Ok(())
     })?;
-    let shared = shared_nodes(fs, pinned, snapshots, &roots)?;
+    let live_only = live_only(fs, pinned, snapshots, &roots)?;
     // (node, generation, since): `since` as in `capture_tree`.
     let mut start: Vec<(u64, u64, Option<u64>)> = vec![(fs.sb.root, 0, None), (fs.sb.chunk_root, fs.sb.chunk_root_generation, None)];
     for (id, bytenr, generation) in roots {
@@ -90,7 +90,7 @@ pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable
             return Err(Error::Changed { logical: bytenr, reason: format!("subvolume {id} has no snapshot") });
         }
     }
-    capture_trees(fs, &mut cap, start, &shared)?;
+    capture_trees(fs, &mut cap, start, &live_only)?;
 
     // Deleted files still open in the live subvolumes.
     let mut orphan_bytes = 0u64;
@@ -170,37 +170,48 @@ struct Building {
     data_bytes: u64,
 }
 
-/// The nodes at the edge of what the snapshots still share with the live subvolumes: everything
-/// referenced by a snapshot node written since the first snapshot of this run. Older nodes are
-/// not descended into: whatever is below a shared node is shared with it.
-fn shared_nodes(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], roots: &[(u64, u64, u64)]) -> Result<HashSet<u64>, Error> {
-    let mut shared = HashSet::new();
-    let Some(first) = pinned.iter().map(|p| p.snapshot_transid).min() else { return Ok(shared) };
-    let mut frontier: Vec<(u64, u64)> = roots.iter().filter(|r| snapshots.contains(&r.0)).map(|r| (r.1, r.2)).collect();
-    shared.extend(frontier.iter().map(|f| f.0));
-    while !frontier.is_empty() {
-        let mut next = Vec::new();
-        for chunk in frontier.chunks(8192) {
-            for node in fs.read_nodes(chunk)? {
-                if node.header.level > 0 {
-                    for (_, child, child_gen) in node.ptrs() {
-                        if shared.insert(child) && child_gen >= first {
-                            next.push((child, child_gen));
-                        }
-                    }
+/// The nodes of the live subvolumes that no snapshot of this run references, whatever their age.
+/// Live and snapshot trees are compared level by level and only what differs is descended into:
+/// whatever is below a node that both reference is shared too.
+fn live_only(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], roots: &[(u64, u64, u64)]) -> Result<HashSet<u64>, Error> {
+    // (node, generation) still to compare, by level: [live, snapshots].
+    let mut levels: [[HashMap<u64, u64>; 2]; 8] = Default::default();
+    for &(id, bytenr, generation) in roots {
+        let side = if snapshots.contains(&id) {
+            1
+        } else if pinned.iter().any(|p| p.subvol == id) {
+            0
+        } else {
+            continue;
+        };
+        let level = fs.read_node(bytenr, generation)?.header.level as usize;
+        levels[level.min(7)][side].insert(bytenr, generation);
+    }
+    let mut only = HashSet::new();
+    for level in (0..8).rev() {
+        let [mut live, mut snap] = std::mem::take(&mut levels[level]);
+        live.retain(|l, _| snap.remove(l).is_none());
+        only.extend(live.keys());
+        if level == 0 {
+            break;
+        }
+        for (side, nodes) in [live, snap].into_iter().enumerate() {
+            let nodes: Vec<(u64, u64)> = nodes.into_iter().collect();
+            for chunk in nodes.chunks(8192) {
+                for node in fs.read_nodes(chunk)? {
+                    levels[level - 1][side].extend(node.ptrs().map(|(_, child, child_gen)| (child, child_gen)));
                 }
             }
         }
-        frontier = next;
     }
-    Ok(shared)
+    Ok(only)
 }
 
 /// Captures trees, level by level with parallel reads. With `since = Some(t)` only the nodes
 /// with generation >= t (those of t itself may have been written after the snapshot) and the
-/// older ones that no snapshot shares any more (not in `shared`) are descended into, and the
+/// older ones that no snapshot shares any more (`live_only`) are descended into, and the
 /// data extents written from t on are captured.
-fn capture_trees(fs: &Filesystem, cap: &mut Building, roots: Vec<(u64, u64, Option<u64>)>, shared: &HashSet<u64>) -> Result<(), Error> {
+fn capture_trees(fs: &Filesystem, cap: &mut Building, roots: Vec<(u64, u64, Option<u64>)>, live_only: &HashSet<u64>) -> Result<(), Error> {
     let mut frontier = roots;
     while !frontier.is_empty() {
         frontier.retain(|(l, _, _)| !cap.nodes.contains_key(l));
@@ -213,7 +224,7 @@ fn capture_trees(fs: &Filesystem, cap: &mut Building, roots: Vec<(u64, u64, Opti
             for (node, &(logical, _, since)) in nodes.into_iter().zip(chunk) {
                 if node.header.level > 0 {
                     for (_, child, child_gen) in node.ptrs() {
-                        if since.is_none_or(|t| child_gen >= t || !shared.contains(&child)) {
+                        if since.is_none_or(|t| child_gen >= t || live_only.contains(&child)) {
                             next.push((child, child_gen, since));
                         }
                     }
