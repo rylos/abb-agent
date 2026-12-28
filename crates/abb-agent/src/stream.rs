@@ -3,6 +3,7 @@
 
 use crate::backup::{Interval, Job, LOG_VOLUME_DONE, LOG_VOLUME_START, Source, alias};
 use crate::disk::Disk;
+use crate::raw;
 use crate::volume::Vol;
 use abb_proto::transport::{Error, Result};
 use abb_proto::{Connection, Value, request};
@@ -161,10 +162,10 @@ pub fn plan_full(d: &Disk, intervals: &[Interval], volumes: &[Vol]) -> Vec<Piece
             if let (Some(p), true) = (&i.part, i.kind == 1 || i.kind == 2) {
                 if !announced[k] {
                     announced[k] = true;
-                    out.push(Piece::Log(LOG_VOLUME_START, alias(p)));
+                    out.push(Piece::Log(LOG_VOLUME_START, raw::log_name(i, p)));
                 }
                 if we >= i.end {
-                    done.push(alias(p));
+                    done.push(raw::log_name(i, p));
                 }
             }
             used |= match i.source {
@@ -194,7 +195,7 @@ pub fn plan_full(d: &Disk, intervals: &[Interval], volumes: &[Vol]) -> Vec<Piece
 pub fn plan_incremental(intervals: &[Interval], volumes: &[Vol], prev: &[Option<Digests>]) -> Vec<Piece> {
     let mut out = Vec::new();
     for i in intervals {
-        let logged = i.part.as_ref().filter(|_| i.kind == 1 || i.kind == 2).map(alias);
+        let logged = i.part.as_ref().filter(|_| i.kind == 1 || i.kind == 2).map(|p| raw::log_name(i, p));
         if let Some(a) = &logged {
             out.push(Piece::Log(LOG_VOLUME_START, a.clone()));
         }

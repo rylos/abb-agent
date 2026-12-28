@@ -93,7 +93,9 @@
 # that changed. The task's source type must be "Entire device". See the README first.
 #
 # A partition the system is using is copied all the same. That copy is NOT a point in time, and
-# the agent cannot verify it: files written meanwhile may be damaged in the backup, which therefore
-# ends as partial. Back up while the machine is idle.
+# the agent cannot verify it: files written meanwhile may be damaged in the backup. The backup is
+# still reported as complete, which here does not mean consistent; the task's log in the console
+# marks the partition "raw copy while in use, may be inconsistent". Back up while the machine is
+# idle.
 # Example: in_use = ["/dev/disk/by-partuuid/0b1c2d3e-…"]
 # in_use = []

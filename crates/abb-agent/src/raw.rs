@@ -4,9 +4,9 @@
 //! They go through the same path as the EFI system partition: raw areas of the disk image, of
 //! which an incremental sends the pieces whose digest changed. Nothing here knows what is inside.
 //! Read while the system may be writing to them, the copy is not a point in time and cannot be
-//! verified: that is the user's choice, and each run says it.
+//! verified: that is the user's choice, and each run says it, in the journal and in the console.
 
-use crate::backup::{Interval, Skip, Source, unreadable};
+use crate::backup::{Interval, Skip, Source, alias, unreadable};
 use crate::config::{self, Raw};
 use crate::disk::{self, Disk, Fs, Partition};
 use std::path::Path;
@@ -79,23 +79,28 @@ pub fn partitions(disks: &[(Disk, Vec<Interval>)]) -> impl Iterator<Item = &Part
     disks.iter().flat_map(|(_, iv)| iv).filter(|i| requested(i)).filter_map(|i| i.part.as_ref())
 }
 
-/// Says how each partition of `[raw]` is copied. True if one is copied while in use: such a
-/// copy is not a point in time and may hold damaged files, so the backup is partial, as it would
-/// be without the partition.
-pub fn report(disks: &[(Disk, Vec<Interval>)]) -> bool {
-    let mut in_use = false;
+/// Says how each partition of `[raw]` is copied. One copied while in use does not make the
+/// backup partial, although the copy is not a point in time and may hold damaged files: Synology's
+/// recovery media does not offer a partial version for *Entire device*, the one way it restores
+/// such a machine whole.
+pub fn report(disks: &[(Disk, Vec<Interval>)]) {
     for p in partitions(disks) {
         let fs = if p.fs.name().is_empty() { "unknown filesystem" } else { p.fs.name() };
         if p.in_use() {
-            in_use = true;
-            eprintln!("/dev/{}: {fs}, copied raw while in use: not a point in time, files written meanwhile may be damaged: partial backup", p.name);
-            crate::ui::step(crate::ui::Mark::Warn, &format!("/dev/{}  {fs} · copied raw while in use: not a point in time, partial backup", p.name));
+            eprintln!("/dev/{}: {fs}, copied raw while in use: not a point in time, files written meanwhile may be damaged", p.name);
+            crate::ui::step(crate::ui::Mark::Warn, &format!("/dev/{}  {fs} · copied raw while in use: not a point in time", p.name));
         } else {
             eprintln!("/dev/{}: {fs}, copied raw", p.name);
             crate::ui::step(crate::ui::Mark::Ok, &format!("/dev/{}  {fs} · copied raw", p.name));
         }
     }
-    in_use
+}
+
+/// The name a volume goes by in the task's log in the ABB console. The console shows only its own
+/// texts, with this name in them: that of a partition copied while in use carries the warning.
+/// `p` is the partition of `i`.
+pub fn log_name(i: &Interval, p: &Partition) -> String {
+    if requested(i) && p.in_use() { format!("{} (raw copy while in use, may be inconsistent)", alias(p)) } else { alias(p) }
 }
 
 /// Partitions under block device `name` (itself, if it is one), through the devices it is built
@@ -262,17 +267,29 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_in_use_makes_the_backup_partial() {
-        let copied = |p: Partition| [disk("zzsda", vec![(p, Source::Raw)])];
-        assert!(report(&copied(part("zzsda2", 2, Fs::Luks, true))));
-        assert!(!report(&copied(part("zzsda2", 2, Fs::Luks, false))));
+    fn a_copy_in_use_is_named_with_the_warning_in_the_console() {
+        use crate::backup::{LOG_VOLUME_DONE, LOG_VOLUME_START};
+        use crate::stream::{Piece, plan_full, plan_incremental};
+        // The names in the log entries of a disk with `p`, the same in a full backup and in an
+        // incremental.
+        let names = |p: Partition, source| {
+            let (d, iv) = disk("zzsda", vec![(p, source)]);
+            let logs = |plan: Vec<Piece>| plan.into_iter().filter_map(|x| if let Piece::Log(t, a) = x { Some((t, a)) } else { None }).collect::<Vec<_>>();
+            let full = logs(plan_full(&d, &iv, &[]));
+            assert_eq!(full, logs(plan_incremental(&iv, &[], &[])));
+            full
+        };
+        let both = |a: &str| vec![(LOG_VOLUME_START, a.to_string()), (LOG_VOLUME_DONE, a.to_string())];
+        assert_eq!(names(part("zzsda2", 2, Fs::Luks, true), Source::Raw), both("/dev/zzsda2 (raw copy while in use, may be inconsistent)"));
+        assert_eq!(names(part("zzsda2", 2, Fs::Luks, false), Source::Raw), both("/dev/zzsda2"));
         // Mounted here: in use if read-write.
         let xfs = |read_only| Partition { mount_path: "/data".into(), mounts: vec!["/data".into()], read_only, ..part("zzsda3", 3, Fs::Xfs, false) };
-        assert!(report(&copied(xfs(false))) && !report(&copied(xfs(true))));
-        // Left out, or an ESP in use, copied without [raw]: not for this to say.
-        assert!(!report(&[disk("zzsda", vec![(part("zzsda2", 2, Fs::Luks, true), Source::Excluded(Skip::Unsupported))])]));
-        assert!(!report(&copied(Partition { mount_path: "/boot/efi".into(), read_only: false, ..part("zzsda1", 1, Fs::Vfat, false) })));
-        assert!(!report(&[]));
+        assert_eq!(names(xfs(false), Source::Raw), both("/data (raw copy while in use, may be inconsistent)"));
+        assert_eq!(names(xfs(true), Source::Raw), both("/data"));
+        // An ESP in use, copied without [raw]: not for this to say. Left out: no entries.
+        let esp = Partition { mount_path: "/boot/efi".into(), read_only: false, ..part("zzsda1", 1, Fs::Vfat, false) };
+        assert_eq!(names(esp, Source::Raw), both("/boot/efi"));
+        assert!(names(part("zzsda2", 2, Fs::Luks, true), Source::Excluded(Skip::Unsupported)).is_empty());
     }
 
     #[test]

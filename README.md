@@ -31,7 +31,7 @@ no kernel module and no Synology binaries.
 | **ext4** | ✅ | ✅ | mounted read-write too, the root filesystem included: frozen for an instant to capture the metadata |
 | **ext3**, **ext2** | ✅ | ✅ | as ext4 |
 | vfat (EFI system partition), BIOS boot | ✅ | ✅ | copied as they are; a mounted ESP that changes while read makes the backup partial |
-| XFS, LVM, LUKS, md-raid, multi-device btrfs | ❌ | | left out, the backup is reported as partial; except for multi-device btrfs, they can be [copied raw](#partitions-copied-raw), still partial while in use |
+| XFS, LVM, LUKS, md-raid, multi-device btrfs | ❌ | | left out, the backup is reported as partial; except for multi-device btrfs, they can be [copied raw](#partitions-copied-raw) |
 
 Disks must use GPT partition tables. A NAS with a kernel older than 5.5 (DSM on Linux 4.4 or
 3.10) reads btrfs only with crc32c checksums: for the others, see
@@ -270,7 +270,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
 | `the abb-agent service is running: stop it first` | `abb-agent connect` writes the agent state the service uses: `sudo systemctl stop abb-agent`, pair, then start it again |
 | `server certificate changed: <new> instead of <old>` | the NAS presents a certificate with another key (a new certificate, or another machine answering at that address). Check the new fingerprint on the NAS (`abb-agent probe <server>` shows what the agent sees; on DSM, `openssl x509 -noout -fingerprint -sha256 -in /usr/local/etc/certificate/ActiveBackup/ActiveBackup/cert.pem`), then `sudo systemctl stop abb-agent`, `sudo abb-agent trust <new>` and start it again |
 | `the NAS no longer knows this device` | the device was removed in the ABB console: pair again with `abb-agent connect` |
-| backup ends with `partial` | a volume could not be backed up (unsupported filesystem…), or one was [copied raw](#partitions-copied-raw) while in use: see `journalctl -u abb-agent` |
+| backup ends with `partial` | a volume could not be backed up (unsupported filesystem…): see `journalctl -u abb-agent` |
 | `result <id> on the server: failure`, and in the ABB console the version is "damaged due to insufficient system resources" and its mount test failed | with `nas_checksums = "all"` in `/etc/abb-agent.toml`: the NAS cannot read a btrfs volume whose checksum is not crc32c. Remove the setting and restart the service (see [Known limitations](#known-limitations)) |
 
 Other commands:
@@ -332,9 +332,11 @@ partition opens with the same passphrase.
 > **A copy of a partition in use is not a point in time, and the agent cannot verify it.** The
 > partition is read over minutes while the system writes to it, so the image can mix data of
 > different moments: files written during the copy can be damaged, and in the worst case so can the
-> filesystem. Such a backup is therefore reported as partial, as it would be without the partition,
-> and the log says why: `copied raw while in use: not a point in time`. Making the copy usable is up
-> to you:
+> filesystem. **The backup is still reported as complete: for these partitions, *complete* does not
+> mean consistent.** A partial version could not be restored whole: Synology's recovery media does
+> not list it for *Entire device restore*. The task's log in the ABB console names the partition
+> `/dev/sda2 (raw copy while in use, may be inconsistent)`, and the journal says
+> `copied raw while in use: not a point in time`. Making the copy usable is up to you:
 >
 > - back up when the machine is idle, and call `sync` in `on_start`;
 > - stop databases, virtual machines and whatever else writes a lot in `on_start`, and start them
@@ -364,10 +366,10 @@ copied, and can be restored:
   restores the partition but ends with an error. The manual mode gives the partition a new
   PARTUUID: correct it in `[raw]` afterwards.
 
-Tested on a NAS (DSM 7.4, Active Backup 3.2.3): an `in_use` copy of a system inside LUKS, restored by
-*Entire device restore* with Synology's recovery media, boots. The other ways to restore have been
-tested only against a test server that imitates Active Backup, with Debian on btrfs inside LUKS2 and
-recovery media 3.2.4.
+Tested on a NAS (DSM 7.4, Active Backup 3.2.3): an `in_use` copy of a system inside LUKS, restored
+whole by Synology's recovery media (*Entire device restore*) and by `abb-restore` (*Entire device*),
+boots. The other ways to restore have been tested only against a test server that imitates Active
+Backup, with Debian on btrfs inside LUKS2 and recovery media 3.2.4.
 
 ## Restore
 

@@ -1013,7 +1013,7 @@ fn run_inner(
     let sess = job.sess;
     job.log(c, LOG_DEVICE_INFO, None);
     scripts::run(job, c, &task.scripts, Hook::Pre, version_id)?;
-    let copied_in_use = raw::report(disks);
+    raw::report(disks);
     let t = Instant::now();
     let volumes = {
         let c = &mut *c;
@@ -1138,7 +1138,6 @@ fn run_inner(
             }
         }
         let complete = !missed
-            && !copied_in_use
             && consistent
             && disks.iter().all(|(d, iv)| unsupported(d, iv).is_empty())
             && volumes.iter().all(|v| !v.incomplete());
