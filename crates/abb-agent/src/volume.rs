@@ -184,7 +184,7 @@ impl Vol {
                     eprintln!("{name}: subvolume {} left out", x.display());
                 }
                 for u in &prep.unpinned {
-                    eprintln!("{name}: {} not snapshotted (active swapfile?): inconsistent data, partial backup", u.display());
+                    eprintln!("{name}: {} not snapshotted (active swapfile in it): its other files may be inconsistent, partial backup", u.display());
                 }
                 Ok(Vol::Btrfs { prep, digests })
             }

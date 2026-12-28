@@ -11,13 +11,15 @@
 //! - the data of files deleted but still open (orphan inodes): btrfs drops them from a new
 //!   snapshot right after creating it, so only the live subvolume references them, whatever
 //!   their age (e.g. a browser's memory-mapped metrics file, rewritten all the time).
+//! - the nodes that btrfs rewrote in the snapshot while dropping those files from it: the live
+//!   subvolume keeps the old ones, which may be of any age, and is now alone in using them.
 //!
 //! These blocks must be read right away, verified and set aside; everything else is shared
 //! with a snapshot and stays put as long as the snapshots exist.
 
 use crate::disk::*;
 use crate::{Error, Filesystem};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const EXTENT_DATA_KEY: u8 = 108;
@@ -70,6 +72,7 @@ pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable
         }
         Ok(())
     })?;
+    let shared = shared_nodes(fs, pinned, snapshots, &roots)?;
     // (node, generation, since): `since` as in `capture_tree`.
     let mut start: Vec<(u64, u64, Option<u64>)> = vec![(fs.sb.root, 0, None), (fs.sb.chunk_root, fs.sb.chunk_root_generation, None)];
     for (id, bytenr, generation) in roots {
@@ -87,7 +90,7 @@ pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable
             return Err(Error::Changed { logical: bytenr, reason: format!("subvolume {id} has no snapshot") });
         }
     }
-    capture_trees(fs, &mut cap, start)?;
+    capture_trees(fs, &mut cap, start, &shared)?;
 
     // Deleted files still open in the live subvolumes.
     let mut orphan_bytes = 0u64;
@@ -167,11 +170,37 @@ struct Building {
     data_bytes: u64,
 }
 
+/// The nodes at the edge of what the snapshots still share with the live subvolumes: everything
+/// referenced by a snapshot node written since the first snapshot of this run. Older nodes are
+/// not descended into: whatever is below a shared node is shared with it.
+fn shared_nodes(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], roots: &[(u64, u64, u64)]) -> Result<HashSet<u64>, Error> {
+    let mut shared = HashSet::new();
+    let Some(first) = pinned.iter().map(|p| p.snapshot_transid).min() else { return Ok(shared) };
+    let mut frontier: Vec<(u64, u64)> = roots.iter().filter(|r| snapshots.contains(&r.0)).map(|r| (r.1, r.2)).collect();
+    shared.extend(frontier.iter().map(|f| f.0));
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for chunk in frontier.chunks(8192) {
+            for node in fs.read_nodes(chunk)? {
+                if node.header.level > 0 {
+                    for (_, child, child_gen) in node.ptrs() {
+                        if shared.insert(child) && child_gen >= first {
+                            next.push((child, child_gen));
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(shared)
+}
+
 /// Captures trees, level by level with parallel reads. With `since = Some(t)` only the nodes
-/// with generation >= t are descended into (older ones are shared with the snapshot taken in
-/// t; those of t itself may have been written after it) and the data extents written from t
-/// on are captured.
-fn capture_trees(fs: &Filesystem, cap: &mut Building, roots: Vec<(u64, u64, Option<u64>)>) -> Result<(), Error> {
+/// with generation >= t (those of t itself may have been written after the snapshot) and the
+/// older ones that no snapshot shares any more (not in `shared`) are descended into, and the
+/// data extents written from t on are captured.
+fn capture_trees(fs: &Filesystem, cap: &mut Building, roots: Vec<(u64, u64, Option<u64>)>, shared: &HashSet<u64>) -> Result<(), Error> {
     let mut frontier = roots;
     while !frontier.is_empty() {
         frontier.retain(|(l, _, _)| !cap.nodes.contains_key(l));
@@ -184,7 +213,7 @@ fn capture_trees(fs: &Filesystem, cap: &mut Building, roots: Vec<(u64, u64, Opti
             for (node, &(logical, _, since)) in nodes.into_iter().zip(chunk) {
                 if node.header.level > 0 {
                     for (_, child, child_gen) in node.ptrs() {
-                        if since.is_none_or(|t| child_gen >= t) {
+                        if since.is_none_or(|t| child_gen >= t || !shared.contains(&child)) {
                             next.push((child, child_gen, since));
                         }
                     }

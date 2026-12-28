@@ -3,7 +3,7 @@
 
 use crate::capture::{self, Capture, Pinned};
 use crate::disk::u64_at;
-use crate::snapshot;
+use crate::{snapshot, swap};
 use crate::exclude;
 use crate::usedmap::{Kind, UsedMap};
 use std::sync::Arc;
@@ -24,8 +24,8 @@ pub struct Prepared {
     pub top: PathBuf,
     /// Snapshot directory for this run.
     pub run_dir: PathBuf,
-    /// Subvolumes that could not be snapshotted (e.g. active swapfile): their data in the image
-    /// is not consistent.
+    /// Subvolumes that could not be snapshotted (active swapfile) and hold other files too: the
+    /// data of those in the image is not consistent.
     pub unpinned: Vec<PathBuf>,
     /// Subvolumes left out of the image (paths from the top level).
     pub excluded: Vec<PathBuf>,
@@ -309,6 +309,15 @@ fn prepare_once(
             Err(e) => eprintln!("cannot leave subvolumes out ({e}): they are backed up too"),
         }
     }
+    // What an active swapfile holds is not backed up, and a subvolume with nothing else in it
+    // needs no snapshot.
+    let mut inconsistent = Vec::new();
+    for (id, path) in unpinned_ids.iter().zip(unpinned) {
+        if !swap::leave_out(&fs, &mut cap, &mut map, *id, &path)? {
+            inconsistent.push(path);
+        }
+    }
+    let unpinned = inconsistent;
     eprintln!(
         "timing: snapshots {:.1}s, capture {:.1}s, used map {:.1}s, exclusion {:.1}s",
         snapshot_time.as_secs_f64(),
