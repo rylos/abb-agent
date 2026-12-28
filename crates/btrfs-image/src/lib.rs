@@ -17,6 +17,7 @@ pub mod exclude;
 pub mod image;
 pub mod prepare;
 pub mod snapshot;
+pub mod swap;
 pub mod usedmap;
 
 use device::Device;
