@@ -72,12 +72,19 @@ fn missing_with<'a>(cfg: &'a Raw, disks: &[Disk]) -> Vec<&'a str> {
     cfg.in_use.iter().map(String::as_str).filter(|e| !known(e)).collect()
 }
 
+/// The partitions copied raw because `[raw]` lists them. The NAS is not given them to mount:
+/// it fails a version with a volume it cannot mount, and it may not be able to mount what the
+/// agent does not read, or copied while in use.
+pub fn partitions(disks: &[(Disk, Vec<Interval>)]) -> impl Iterator<Item = &Partition> {
+    disks.iter().flat_map(|(_, iv)| iv).filter(|i| requested(i)).filter_map(|i| i.part.as_ref())
+}
+
 /// Says how each partition of `[raw]` is copied. True if one is copied while in use: such a
 /// copy is not a point in time and may hold damaged files, so the backup is partial, as it would
 /// be without the partition.
 pub fn report(disks: &[(Disk, Vec<Interval>)]) -> bool {
     let mut in_use = false;
-    for p in disks.iter().flat_map(|(_, iv)| iv).filter(|i| requested(i)).filter_map(|i| i.part.as_ref()) {
+    for p in partitions(disks) {
         let fs = if p.fs.name().is_empty() { "unknown filesystem" } else { p.fs.name() };
         if p.in_use() {
             in_use = true;
@@ -137,15 +144,6 @@ fn partitions_of(m: &disk::Mount) -> Vec<String> {
 /// The system is on this partition: `/`, or what [`mark_system`] noted.
 pub fn holds_system(p: &Partition) -> bool {
     p.mounts.iter().any(|m| m == "/") || (p.mount_path.is_empty() && !p.mounts.is_empty())
-}
-
-/// Takes the partitions copied raw because of `[raw]` out of the spec's mount map (by mount
-/// path): the server fails a version with a volume it cannot mount, and it may not be able to
-/// mount what the agent does not read or was copied while in use.
-pub fn withhold(mount_map: &mut serde_json::Map<String, serde_json::Value>, disks: &[(Disk, Vec<Interval>)]) {
-    for p in disks.iter().flat_map(|(_, iv)| iv).filter(|i| requested(i)).filter_map(|i| i.part.as_ref()) {
-        mount_map.remove(&p.mount_path);
-    }
 }
 
 /// A partition that holds `/` or `/boot` through other devices (LUKS, LVM) has no mount point of
@@ -336,8 +334,6 @@ mod tests {
         let mounted = |name: &str, n, fs, path: &str| Partition { mount_path: path.into(), mounts: vec![path.into()], read_only: false, ..part(name, n, fs, false) };
         let (esp, xfs, root) = (mounted("zzsda1", 1, Fs::Vfat, "/boot"), mounted("zzsda2", 2, Fs::Xfs, "/data"), mounted("zzsda3", 3, Fs::Ext(4), "/"));
         let disks = [disk("zzsda", vec![(esp, Source::Raw), (xfs, Source::Raw), (root, Source::Vol(0)), (part("zzsda4", 4, Fs::Luks, true), Source::Raw)])];
-        let mut map: serde_json::Map<String, serde_json::Value> = ["/", "/boot", "/data"].iter().map(|m| (m.to_string(), true.into())).collect();
-        withhold(&mut map, &disks);
-        assert_eq!(map.keys().collect::<Vec<_>>(), ["/", "/boot"]);
+        assert_eq!(partitions(&disks).map(|p| p.name.as_str()).collect::<Vec<_>>(), ["zzsda2", "zzsda4"]);
     }
 }

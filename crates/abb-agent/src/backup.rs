@@ -388,7 +388,6 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
             "need_upload": true,
         }));
     }
-    raw::withhold(&mut mount_map, disks);
     json!({
         "agent_version": abb_proto::transport::agent_build(),
         "device_spec": {
@@ -1086,7 +1085,7 @@ fn run_inner(
             .collect();
         let to_read: u64 = transfer.iter().sum();
         crate::ui::step(crate::ui::Mark::Ok, &format!("{} to read{}", crate::ui::size(to_read), if prev.is_some() { " (blocks changed since the base version)" } else { "" }));
-        let mut unmountable = Vec::new();
+        let mut unmountable: Vec<&str> = raw::partitions(disks).map(|p| p.name.as_str()).collect();
         if crate::config::get().btrfs.nas_checksums == NasChecksums::Crc32c {
             for (p, v) in volume_parts.iter().zip(&volumes) {
                 let Vol::Btrfs { prep, .. } = v else { continue };
@@ -1413,6 +1412,34 @@ mod tests {
         assert_eq!(some["device_spec"]["is_bootable"], true);
         let root = &some["device_spec"]["disk_layout"]["0"][0];
         assert_eq!((&root["mount_path"], &root["is_excluded"]), (&json!("/"), &json!(false)));
+    }
+
+    #[test]
+    fn partitions_copied_raw_are_sent_but_not_in_the_mount_map() {
+        let host = crate::host::Host {
+            device_uuid: String::new(),
+            host_name: String::new(),
+            os_name: String::new(),
+            kernel_version: String::new(),
+            time_zone: 0,
+            cpu_number: 1,
+            memory_size: 1,
+        };
+        let sess = Session { state: crate::state::State::default(), host };
+        let mounted = |p: Partition, path: &str| Partition { mount_path: path.into(), mounts: vec![path.into()], read_only: false, ..p };
+        let esp = mounted(Partition { type_guid: disk::GUID_ESP.into(), ..part("zzsda1", 1, 1 << 20, Fs::Vfat, "AB-CD") }, "/boot/efi");
+        let xfs = mounted(part("zzsda2", 2, 2 << 30, Fs::Xfs, "x"), "/data");
+        let d = disk("zzsda", vec![esp, xfs]);
+        let mut iv = plan(&d, &mut Vec::new(), &Selection::WholeDevice);
+        // As `[raw]` turns it.
+        let i = iv.iter_mut().find(|i| i.part.as_ref().is_some_and(|p| p.fs == Fs::Xfs)).unwrap();
+        assert_eq!(i.source, Source::Excluded(Skip::Unsupported));
+        (i.kind, i.source) = (2, Source::Raw);
+        let disks = vec![(d, iv)];
+        let unmountable: Vec<&str> = raw::partitions(&disks).map(|p| p.name.as_str()).collect();
+        let s = spec(&sess, &disks, &[0], &[0], false, 0, "run", &unmountable);
+        assert_eq!(s["device_spec"]["mount_map"].as_object().unwrap().keys().collect::<Vec<_>>(), ["/boot/efi"]);
+        assert_eq!(s["device_spec"]["disk_layout"]["0"][1]["mount_path"], "/data");
     }
 
     #[test]
