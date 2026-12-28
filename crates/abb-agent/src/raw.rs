@@ -72,18 +72,23 @@ fn missing_with<'a>(cfg: &'a Raw, disks: &[Disk]) -> Vec<&'a str> {
     cfg.in_use.iter().map(String::as_str).filter(|e| !known(e)).collect()
 }
 
-/// Says how each partition of `[raw]` is copied.
-pub fn report(disks: &[(Disk, Vec<Interval>)]) {
+/// Says how each partition of `[raw]` is copied. True if one is copied while in use: such a
+/// copy is not a point in time and may hold damaged files, so the backup is partial, as it would
+/// be without the partition.
+pub fn report(disks: &[(Disk, Vec<Interval>)]) -> bool {
+    let mut in_use = false;
     for p in disks.iter().flat_map(|(_, iv)| iv).filter(|i| requested(i)).filter_map(|i| i.part.as_ref()) {
         let fs = if p.fs.name().is_empty() { "unknown filesystem" } else { p.fs.name() };
-        let (mark, how) = if p.in_use() {
-            (crate::ui::Mark::Warn, "copied raw while in use: not a point in time")
+        if p.in_use() {
+            in_use = true;
+            eprintln!("/dev/{}: {fs}, copied raw while in use: not a point in time, files written meanwhile may be damaged: partial backup", p.name);
+            crate::ui::step(crate::ui::Mark::Warn, &format!("/dev/{}  {fs} · copied raw while in use: not a point in time, partial backup", p.name));
         } else {
-            (crate::ui::Mark::Ok, "copied raw")
-        };
-        eprintln!("/dev/{}: {fs}, {how}", p.name);
-        crate::ui::step(mark, &format!("/dev/{}  {fs} · {how}", p.name));
+            eprintln!("/dev/{}: {fs}, copied raw", p.name);
+            crate::ui::step(crate::ui::Mark::Ok, &format!("/dev/{}  {fs} · copied raw", p.name));
+        }
     }
+    in_use
 }
 
 /// Partitions under block device `name` (itself, if it is one), through the devices it is built
@@ -256,6 +261,20 @@ mod tests {
         let (known, _) = disk("zzsda", vec![(part("zzsda1", 1, Fs::Luks, true), Source::Raw), (part("zzsda2", 2, Fs::Luks, true), Source::Raw)]);
         assert_eq!(missing_with(&c, &[known]), ["/nonexistent/zzsda1", "zzsda9"]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_copy_in_use_makes_the_backup_partial() {
+        let copied = |p: Partition| [disk("zzsda", vec![(p, Source::Raw)])];
+        assert!(report(&copied(part("zzsda2", 2, Fs::Luks, true))));
+        assert!(!report(&copied(part("zzsda2", 2, Fs::Luks, false))));
+        // Mounted here: in use if read-write.
+        let xfs = |read_only| Partition { mount_path: "/data".into(), mounts: vec!["/data".into()], read_only, ..part("zzsda3", 3, Fs::Xfs, false) };
+        assert!(report(&copied(xfs(false))) && !report(&copied(xfs(true))));
+        // Left out, or an ESP in use, copied without [raw]: not for this to say.
+        assert!(!report(&[disk("zzsda", vec![(part("zzsda2", 2, Fs::Luks, true), Source::Excluded(Skip::Unsupported))])]));
+        assert!(!report(&copied(Partition { mount_path: "/boot/efi".into(), read_only: false, ..part("zzsda1", 1, Fs::Vfat, false) })));
+        assert!(!report(&[]));
     }
 
     #[test]

@@ -92,7 +92,8 @@
 # path (`ls -l /dev/disk/by-partuuid`). Every backup reads the whole partition and sends the MiBs
 # that changed. The task's source type must be "Entire device". See the README first.
 #
-# Copied while the system uses them. This is NOT a point in time, and the agent cannot verify it:
-# files written during the copy may be damaged in the backup. Back up while the machine is idle.
+# A partition the system is using is copied all the same. That copy is NOT a point in time, and
+# the agent cannot verify it: files written meanwhile may be damaged in the backup, which therefore
+# ends as partial. Back up while the machine is idle.
 # Example: in_use = ["/dev/disk/by-partuuid/0b1c2d3e-…"]
 # in_use = []

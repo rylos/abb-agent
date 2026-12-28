@@ -60,7 +60,7 @@ rm -f "$WORK"/out.*
 
 echo "== in use"
 config "in_use = [\"$PART\"]"; r=0; bench || r=1; ok $r "copied"
-r=0; grep -q "p2: crypto_LUKS, copied raw while in use: not a point in time" "$WORK/log" || r=1; ok $r "the log says that it is not a point in time"
+r=0; grep -q "p2: crypto_LUKS, copied raw while in use: not a point in time.*: partial backup" "$WORK/log" || r=1; ok $r "the log says that it is not a point in time, and partial"
 r=0; ! grep -aq PLAINTEXT-MARKER "$WORK"/out.*.img || r=1; ok $r "no plaintext in the image"
 IMG=$(losetup -f --show -r -P -b "${SECTOR:-512}" "$WORK"/out.*.img); udevadm settle
 r=0; cryptsetup open --readonly --key-file "$WORK/pass" "${IMG}p2" abbraw-img || r=1; ok $r "the image opens with the passphrase"

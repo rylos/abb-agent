@@ -31,7 +31,7 @@ no kernel module and no Synology binaries.
 | **ext4** | ✅ | ✅ | mounted read-write too, the root filesystem included: frozen for an instant to capture the metadata |
 | **ext3**, **ext2** | ✅ | ✅ | as ext4 |
 | vfat (EFI system partition), BIOS boot | ✅ | ✅ | copied as they are; a mounted ESP that changes while read makes the backup partial |
-| XFS, LVM, LUKS, md-raid, multi-device btrfs | ❌ | | left out, the backup is reported as partial; except for multi-device btrfs, they can be [copied raw](#partitions-copied-raw) |
+| XFS, LVM, LUKS, md-raid, multi-device btrfs | ❌ | | left out, the backup is reported as partial; except for multi-device btrfs, they can be [copied raw](#partitions-copied-raw), still partial while in use |
 
 Disks must use GPT partition tables. A NAS with a kernel older than 5.5 (DSM on Linux 4.4 or
 3.10) reads btrfs only with crc32c checksums: for the others, see
@@ -270,7 +270,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
 | `the abb-agent service is running: stop it first` | `abb-agent connect` writes the agent state the service uses: `sudo systemctl stop abb-agent`, pair, then start it again |
 | `server certificate changed: <new> instead of <old>` | the NAS presents a certificate with another key (a new certificate, or another machine answering at that address). Check the new fingerprint on the NAS (`abb-agent probe <server>` shows what the agent sees; on DSM, `openssl x509 -noout -fingerprint -sha256 -in /usr/local/etc/certificate/ActiveBackup/ActiveBackup/cert.pem`), then `sudo systemctl stop abb-agent`, `sudo abb-agent trust <new>` and start it again |
 | `the NAS no longer knows this device` | the device was removed in the ABB console: pair again with `abb-agent connect` |
-| backup ends with `partial` | a volume could not be backed up (unsupported filesystem…): see `journalctl -u abb-agent` |
+| backup ends with `partial` | a volume could not be backed up (unsupported filesystem…), or one was [copied raw](#partitions-copied-raw) while in use: see `journalctl -u abb-agent` |
 | `result <id> on the server: failure`, and in the ABB console the version is "damaged due to insufficient system resources" and its mount test failed | with `nas_checksums = "all"` in `/etc/abb-agent.toml`: the NAS cannot read a btrfs volume whose checksum is not crc32c. Remove the setting and restart the service (see [Known limitations](#known-limitations)) |
 
 Other commands:
@@ -332,8 +332,9 @@ partition opens with the same passphrase.
 > **A copy of a partition in use is not a point in time, and the agent cannot verify it.** The
 > partition is read over minutes while the system writes to it, so the image can mix data of
 > different moments: files written during the copy can be damaged, and in the worst case so can the
-> filesystem. The backup is reported as complete all the same; only the log says
-> `copied raw while in use: not a point in time`. Making the copy usable is up to you:
+> filesystem. Such a backup is therefore reported as partial, as it would be without the partition,
+> and the log says why: `copied raw while in use: not a point in time`. Making the copy usable is up
+> to you:
 >
 > - back up when the machine is idle, and call `sync` in `on_start`;
 > - stop databases, virtual machines and whatever else writes a lot in `on_start`, and start them
