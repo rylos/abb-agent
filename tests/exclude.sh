@@ -5,7 +5,7 @@
 # mount, drop the excluded subvolumes in the cleaner, pass check and scrub again, and keep the
 # other files intact; data used only by @games must not be in the image.
 # Usage: sudo tests/exclude.sh <work dir>
-# A checksum type other than crc32c: sudo BTRFS_CSUM=sha256 tests/exclude.sh … (or xxhash).
+# A checksum type other than crc32c: sudo BTRFS_CSUM=sha256 tests/exclude.sh … (or xxhash, blake2).
 set -euo pipefail
 WORK=$(realpath -m "${1:?work dir}")
 BIN=$(dirname "$(realpath "$0")")/../target/release/abb-agent

@@ -49,6 +49,14 @@
 # those snapshots too. Subvolumes nested inside an excluded one are excluded with it.
 # Example: exclude_subvolumes = ["@games", "btrbk_snapshots/@games.*"]
 # exclude_subvolumes = []
+# After each upload the NAS mounts the volumes to check the new version, and fails it when it
+# cannot read one. Before Linux 5.5 (most DSM models run 4.4 or 3.10) it reads btrfs only with
+# crc32c checksums.
+#   "crc32c"  mounted btrfs volumes with another checksum are left out of that check: they are
+#             stored in the disk image, but their files cannot be browsed or restored from the
+#             portal.
+#   "all"     the NAS checks them too: only if it runs Linux 5.5 or later (`uname -r`).
+# nas_checksums = "crc32c"
 
 [ext]
 # ext2/3/4 filesystems mounted read-write (the root filesystem too) are frozen for an instant

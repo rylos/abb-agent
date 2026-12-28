@@ -4,7 +4,7 @@
 # to btrfs and ext4 (ext4 is excluded, or frozen with `freeze`). With `corrupt` it alters a data sector on disk
 # (underneath btrfs) and expects the checksum verification to report it.
 # Usage: sudo tests/bench.sh <work dir> [corrupt|freeze|swap]
-# A checksum type other than crc32c: sudo BTRFS_CSUM=sha256 tests/bench.sh … (or xxhash).
+# A checksum type other than crc32c: sudo BTRFS_CSUM=sha256 tests/bench.sh … (or xxhash, blake2).
 set -euo pipefail
 
 WORK=$(realpath -m "${1:?work dir}")

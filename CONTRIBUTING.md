@@ -36,7 +36,7 @@ argument:
   opens the images, and checks that devices that are not a snapshot of it are refused.
 
 `bench.sh`, `exclude.sh` and `coherence.sh` create their btrfs with the default checksum, crc32c;
-`sudo BTRFS_CSUM=sha256 tests/bench.sh <dir>` (or `xxhash`) passes another type to
+`sudo BTRFS_CSUM=sha256 tests/bench.sh <dir>` (or `xxhash`, `blake2`) passes another type to
 `mkfs.btrfs --csum`. Each script prints the type it used.
 
 Please run the relevant ones before sending a pull request that touches the image code. Never run
