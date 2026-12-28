@@ -1014,13 +1014,10 @@ fn run_inner(
     let sess = job.sess;
     job.log(c, LOG_DEVICE_INFO, None);
     scripts::run(job, c, &task.scripts, Hook::Pre, version_id)?;
-    // Before the volumes are prepared, which can take long: the snapshots of `[raw]` are new now.
-    let devs = raw::open(disks);
+    raw::report(disks);
     let t = Instant::now();
     let volumes = {
         let c = &mut *c;
-        // Nothing to prepare if the disks cannot be read.
-        let volume_parts = if devs.is_ok() { volume_parts } else { &[] };
         prepare_volumes(volume_parts, &job.run_name, |p, done| {
             if !done {
                 crate::ui::busy(&format!("{}: snapshot and changed blocks", alias(p)));
@@ -1035,7 +1032,6 @@ fn run_inner(
     }
     // The post script runs right after the snapshots, whether they succeeded or not.
     let post = scripts::run(job, c, &task.scripts, Hook::Post, version_id);
-    let devs = devs?;
     let mut volumes = volumes?;
     if let Err(e) = post {
         volumes.into_iter().for_each(Vol::cleanup);
@@ -1082,7 +1078,7 @@ fn run_inner(
             if disks.iter().any(|(_, iv)| iv.iter().any(raw::requested)) {
                 crate::ui::busy("reading the partitions copied raw, to find what changed");
             }
-            stream::settle_raw(&mut plans, &devs, raws, control::should_stop)?;
+            stream::settle_raw(&mut plans, disks, raws, control::should_stop)?;
         }
         let transfer: Vec<u64> = plans
             .iter()
@@ -1125,7 +1121,7 @@ fn run_inner(
         )?;
         job.log(c, LOG_UPLOAD_SPEC_DONE, None);
 
-        stream::upload(job, c, disks, &devs, &plans, &volumes, prev, snapshot_time, (task.compression, task.encryption), raws)?;
+        stream::upload(job, c, disks, &plans, &volumes, prev, snapshot_time, (task.compression, task.encryption), raws)?;
         let mut consistent = true;
         for ((d, p), h) in live.iter().zip(before) {
             if partition_digest(d, p)? != h {
@@ -1185,12 +1181,12 @@ pub fn bench(names: Vec<String>, limit: Option<u64>, image: Option<&str>) -> Res
             eprintln!("{}: excluded ({})", alias(p), p.fs.name());
         }
     }
-    let devs = raw::open(&disks)?;
+    raw::report(&disks);
     let t = Instant::now();
     let volumes = prepare_volumes(&volume_parts, &format!("abb-bench-{}", now()), |_, _| {})?;
     eprintln!("preparation and digests: {:.1}s ({} workers)", t.elapsed().as_secs_f64(), stream::workers());
     let t = Instant::now();
-    let result = stream::bench(&disks, &devs, &volumes, limit, image);
+    let result = stream::bench(&disks, &volumes, limit, image);
     volumes.into_iter().for_each(Vol::cleanup);
     let (raw, packed) = result?;
     let s = t.elapsed().as_secs_f64();

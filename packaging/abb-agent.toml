@@ -96,9 +96,3 @@
 # files written during the copy may be damaged in the backup. Back up while the machine is idle.
 # Example: in_use = ["/dev/disk/by-partuuid/0b1c2d3e-…"]
 # in_use = []
-# Copied from a point-in-time device instead, which the on_start command above makes and the
-# on_finish one removes: partition = device. The device must hold the whole partition; for LUKS,
-# it may leave out the header. The backup fails if on_start fails, or if the device is missing,
-# looks more than 30 minutes old, or does not show that partition's data.
-# Example: snapshots = { "/dev/disk/by-partuuid/0b1c2d3e-…" = "/dev/mapper/snapshot" }
-# snapshots = {}

@@ -106,9 +106,6 @@ pub struct Raw {
     /// Partitions the agent does not read (LUKS, LVM…) to copy as they are, even while in use,
     /// instead of leaving them out: paths such as /dev/disk/by-partuuid/…. Not a point in time.
     pub in_use: Vec<String>,
-    /// The same, read from a point-in-time device that `hooks.on_start` makes: partition →
-    /// device. Used for a partition also listed in `in_use`.
-    pub snapshots: std::collections::BTreeMap<String, String>,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -175,8 +172,9 @@ mod tests {
     #[test]
     fn raw_section_as_shipped() {
         let shipped = include_str!("../../../packaging/abb-agent.toml");
-        let edited = shipped.replace("# in_use = []", "in_use = [\"/dev/disk/by-partuuid/x\"]").replace("# snapshots = {}", "snapshots = { \"/dev/a\" = \"/dev/b\" }");
-        let raw = toml::from_str::<Config>(&edited).unwrap().raw;
-        assert_eq!((raw.in_use.len(), raw.snapshots["/dev/a"].as_str()), (1, "/dev/b"));
+        let edited = shipped.replace("# in_use = []", "in_use = [\"/dev/disk/by-partuuid/x\"]");
+        assert_eq!(toml::from_str::<Config>(&edited).unwrap().raw.in_use, ["/dev/disk/by-partuuid/x"]);
+        // What an earlier version accepted is refused, not ignored.
+        assert!(toml::from_str::<Config>(&format!("{edited}snapshots = {{}}\n")).is_err());
     }
 }

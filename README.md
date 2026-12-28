@@ -338,7 +338,6 @@ partition opens with the same passphrase.
 > - back up when the machine is idle, and call `sync` in `on_start`;
 > - stop databases, virtual machines and whatever else writes a lot in `on_start`, and start them
 >   again in `on_finish` (the console's post script runs before the partition is read);
-> - or give the agent a snapshot to read (below), which avoids the problem;
 > - and restore to a spare disk now and then, to check that it opens and its files are intact.
 >
 > In a test with btrfs on LUKS (3 GiB, copied in one to two minutes), 4 copies out of 4 were clean
@@ -346,26 +345,7 @@ partition opens with the same passphrase.
 > files, all among those being written in the 3 that were examined. A volume spread over several
 > partitions (RAID, LVM, btrfs) is more exposed: each partition is read at a different time.
 
-**From a snapshot.** If something else can make a point-in-time copy of the partition, for example
-a device-mapper snapshot, the agent reads that device instead:
-
-```toml
-[hooks]
-on_start = "/usr/local/sbin/make-snapshot"
-on_finish = "/usr/local/sbin/remove-snapshot"
-
-[raw]
-snapshots = { "/dev/disk/by-partuuid/0b1c2d3e-…" = "/dev/mapper/snapshot" }
-```
-
-The device must hold the whole partition; for LUKS it may leave out the header, which is then read
-from the partition (not while `cryptsetup reencrypt` runs). The backup fails if `on_start` fails, or
-if the device is missing, looks more than 30 minutes old, is not built on the partition, has another
-size, does not show the partition's data, or runs out of room. The agent cannot tell a snapshot from
-a plain mapping of the partition, and udev can make an old device look new: have `on_start` fail
-when it cannot make a new one.
-
-What it costs, either way:
+What it costs:
 
 - Every backup reads the whole partition. An incremental sends the MiBs that changed.
 - Encrypted data does not compress. A LUKS header is kept as it was: an old version opens with the
@@ -386,7 +366,7 @@ copied, and can be restored:
 Tested on a NAS (DSM 7.4, Active Backup 3.2.3): an `in_use` copy of a system inside LUKS, restored by
 *Entire device restore* with Synology's recovery media, boots. The other ways to restore have been
 tested only against a test server that imitates Active Backup, with Debian on btrfs inside LUKS2 and
-recovery media 3.2.4; copies from a snapshot, only in a virtual machine and without a server.
+recovery media 3.2.4.
 
 ## Restore
 
