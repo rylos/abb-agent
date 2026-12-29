@@ -975,7 +975,7 @@ mod screenshots {
             9 => "EFI system partition".to_string(),
             _ => mount.to_string(),
         };
-        Partition { number, offset, length, label, mount_path: mount.into(), device: String::new(), fs: fs.into(), attribute, excluded: false }
+        Partition { number, offset, length, label, mount_path: mount.into(), device: String::new(), fs: fs.into(), attribute, excluded: false, system_drive: false }
     }
 
     fn version(id: u64, time: u64) -> Version {

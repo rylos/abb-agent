@@ -19,6 +19,7 @@ pub struct Config {
     pub performance: Performance,
     pub hooks: Hooks,
     pub agent: Agent,
+    pub raw: Raw,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -99,6 +100,14 @@ pub struct Hooks {
     pub on_finish: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Raw {
+    /// Partitions the agent does not read (LUKS, LVM…) to copy as they are, even while in use,
+    /// instead of leaving them out: paths such as /dev/disk/by-partuuid/…. Not a point in time.
+    pub in_use: Vec<String>,
+}
+
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
 pub fn path() -> String {
@@ -158,5 +167,14 @@ mod tests {
         // Without the section line, the error says where it belongs.
         let e = toml::from_str::<Config>("on_boot = false").unwrap_err().to_string();
         assert!(misplaced(&e).contains("[schedule]"), "{e}");
+    }
+
+    #[test]
+    fn raw_section_as_shipped() {
+        let shipped = include_str!("../../../packaging/abb-agent.toml");
+        let edited = shipped.replace("# in_use = []", "in_use = [\"/dev/disk/by-partuuid/x\"]");
+        assert_eq!(toml::from_str::<Config>(&edited).unwrap().raw.in_use, ["/dev/disk/by-partuuid/x"]);
+        // What an earlier version accepted is refused, not ignored.
+        assert!(toml::from_str::<Config>(&format!("{edited}snapshots = {{}}\n")).is_err());
     }
 }
