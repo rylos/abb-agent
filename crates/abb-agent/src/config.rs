@@ -169,6 +169,15 @@ mod tests {
         assert!(misplaced(&e).contains("[schedule]"), "{e}");
     }
 
+    /// The packages install it as /etc/abb-agent.toml: any change to it, even in a comment, leaves
+    /// a .pacnew (or a question from dpkg) on every machine with a configuration of its own.
+    #[test]
+    fn installed_file_never_changes() {
+        let installed = include_str!("../../../packaging/etc-abb-agent.toml");
+        assert!(toml::from_str::<toml::Table>(installed).unwrap().is_empty());
+        assert_eq!(xxhash_rust::xxh3::xxh3_64(installed.as_bytes()), 0xd30431720cc0a3f2);
+    }
+
     #[test]
     fn raw_section_as_shipped() {
         let shipped = include_str!("../../../packaging/abb-agent.toml");

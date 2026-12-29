@@ -1,0 +1,10 @@
+# abb-agent configuration. Nothing is set here: the agent uses its defaults.
+#
+# All the settings, each with its explanation and its default, are in
+#   /usr/share/abb-agent/abb-agent.toml
+# Copy here the ones to change, each under its [section] line, or start from the whole file:
+#   sudo cp /usr/share/abb-agent/abb-agent.toml /etc/abb-agent.toml
+#
+# Updates change that file, never this one: this is your configuration.
+# Apply changes with `systemctl restart abb-agent`; `abb-agent config` shows the
+# configuration in effect.

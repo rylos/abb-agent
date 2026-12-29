@@ -67,9 +67,11 @@ This project is not affiliated with, endorsed or supported by Synology Inc. "Syn
 
    The device and its backup task appear in the ABB console. Rename the task or set its
    retention there if you like.
-4. **Configure** `/etc/abb-agent.toml`. As installed every setting is a comment: uncomment at least
-   the disks to back up, e.g. `disks = ["system"]`, and the schedule you want. Each setting stays
-   under its `[section]` line.
+4. **Configure** `/etc/abb-agent.toml`. The packages install it empty and never change it again: start
+   from the template with all the settings
+   (`sudo cp /usr/share/abb-agent/abb-agent.toml /etc/abb-agent.toml`) and uncomment at least the
+   disks to back up, e.g. `disks = ["system"]`, and the schedule you want. Each setting stays under
+   its `[section]` line.
 5. **Start** the service. The first backup runs right away (after every boot by default), the
    following ones are incremental:
 
@@ -248,9 +250,11 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
    same key, as DSM does when it renews a Let's Encrypt certificate, is accepted and pinned in
    place of the old one.
 
-2. Edit `/etc/abb-agent.toml`. As installed every setting is a comment, so each has its
-   default (all internal disks, a backup after every boot): uncomment what you want, at least the
-   disks (e.g. `disks = ["system"]`), and leave each setting under its `[section]` line.
+2. Edit `/etc/abb-agent.toml`. As installed it sets nothing, so each setting has its default (all
+   internal disks, a backup after every boot). The template with all of them, explained, is
+   `/usr/share/abb-agent/abb-agent.toml`: copy it to `/etc/abb-agent.toml` and uncomment what you
+   want, at least the disks (e.g. `disks = ["system"]`), leaving each setting under its `[section]`
+   line. Updates change the template, not your configuration.
 
 3. Start the service:
 

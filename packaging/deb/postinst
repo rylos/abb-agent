@@ -12,8 +12,9 @@ else
   cat <<'MSG'
 abb-agent is installed but does nothing yet. To set it up:
   1. Pair with the NAS:  sudo abb-agent connect -a <nas> -u <dsm user>
-  2. Edit /etc/abb-agent.toml: every setting is commented out; choose the disks
-     (e.g. disks = ["system"]), schedule, excluded subvolumes and hooks.
+  2. Edit /etc/abb-agent.toml: choose the disks (e.g. disks = ["system"]),
+     schedule, excluded subvolumes and hooks. All the settings are explained in
+     /usr/share/abb-agent/abb-agent.toml: copy it there to start from it.
   3. Start the service:  sudo systemctl enable --now abb-agent
      and, if you exclude subvolumes:  sudo systemctl enable abb-agent-fixup
 MSG

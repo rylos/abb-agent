@@ -54,7 +54,7 @@ mkdir -p "$dist/build/$bin" "$dist/build/pkg"
 tar -xf "$dist"/abb-agent-"$version"-*-x86_64.pkg.tar.zst -C "$dist/build/pkg"
 cp "$dist/build/pkg/usr/bin/abb-agent" "$dist/build/pkg/usr/bin/abb-restore" \
   "$src/packaging/systemd/abb-agent.service" "$src/packaging/systemd/abb-agent-fixup.service" \
-  "$src/packaging/systemd/abb-agent.tmpfiles" "$src/packaging/abb-agent.toml" "$src/README.md" "$src/LICENSE" \
+  "$src/packaging/systemd/abb-agent.tmpfiles" "$src/packaging/abb-agent.toml" "$src/packaging/etc-abb-agent.toml" "$src/README.md" "$src/LICENSE" \
   "$dist/build/$bin/"
 tgz "$dist/$bin.tar.gz" "$dist/build" "$bin"
 
