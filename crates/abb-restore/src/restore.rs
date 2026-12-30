@@ -754,7 +754,8 @@ fn download(
         let i = jobs.partition_point(|j| (j.range.image_path.as_str(), j.range.offset) <= (path, offset));
         i.checked_sub(1).filter(|&i| jobs[i].range.image_path == path)
     };
-    let mut attempt = 0;
+    let written = |jobs: &[Job]| -> u64 { jobs.iter().map(|j| j.range.done).sum() };
+    let mut resumes = Resumes::new(written(jobs));
     // A write to a local disk that failed: not a network error, not retried.
     let mut disk_error = None;
     loop {
@@ -816,13 +817,45 @@ fn download(
             }
             Err(e) if cancel.load(Ordering::Relaxed) => return Err(format!("cancelled ({e})")),
             Err(e) if stop.load(Ordering::Relaxed) => return Err(e.to_string()),
-            Err(abb_proto::Error::Io(e)) if attempt < 10 && e.kind() != std::io::ErrorKind::Other => {
-                attempt += 1;
+            Err(abb_proto::Error::Io(e)) if e.kind() != std::io::ErrorKind::Other => {
+                let Some((attempt, wait)) = resumes.next(written(jobs)) else {
+                    return Err(abb_proto::Error::Io(e).to_string());
+                };
                 warn(format!("connection lost ({e}), resuming (attempt {attempt})"));
-                std::thread::sleep(Duration::from_secs((1u64 << attempt).min(30)));
+                std::thread::sleep(wait);
             }
             Err(e) => return Err(e.to_string()),
         }
+    }
+}
+
+/// Attempts to resume a stream after a lost connection. The limit is for a server that does not
+/// come back: a connection that brought new data starts the count, and the wait, again.
+struct Resumes {
+    attempt: u32,
+    /// Bytes written when the count last started.
+    written: u64,
+}
+
+impl Resumes {
+    /// Attempts in a row without new data.
+    const MAX: u32 = 10;
+
+    fn new(written: u64) -> Self {
+        Resumes { attempt: 0, written }
+    }
+
+    /// After a lost connection, with the bytes written so far: the number of the next attempt
+    /// and the wait before it, or None after [`Self::MAX`] attempts that brought nothing.
+    fn next(&mut self, written: u64) -> Option<(u32, Duration)> {
+        if written > self.written {
+            (self.attempt, self.written) = (0, written);
+        }
+        if self.attempt == Self::MAX {
+            return None;
+        }
+        self.attempt += 1;
+        Some((self.attempt, Duration::from_secs((1u64 << self.attempt).min(30))))
     }
 }
 
@@ -1131,5 +1164,27 @@ mod tests {
         drop(Undo(vec![(path.clone(), f.try_clone().unwrap(), vec![(0, 10)])]));
         assert_eq!(read(9), 0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn resumes_count_attempts_without_new_data() {
+        let secs = |r: Option<(u32, Duration)>| r.map(|(a, w)| (a, w.as_secs()));
+        let mut r = Resumes::new(5 * MIB);
+        // In a row without new data: ten attempts, the wait doubling up to 30 s, then none.
+        let waits: Vec<u64> = (0..10).map(|_| secs(r.next(5 * MIB)).unwrap().1).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30, 30, 30, 30]);
+        assert_eq!(r.next(5 * MIB), None);
+        // New data starts the count and the wait again.
+        let mut r = Resumes::new(0);
+        for _ in 0..9 {
+            r.next(0);
+        }
+        assert_eq!(secs(r.next(MIB)), Some((1, 2)));
+        assert_eq!(secs(r.next(MIB)), Some((2, 4)));
+        // Many lost connections, each after some data: never given up.
+        let mut r = Resumes::new(0);
+        for i in 1..=100 {
+            assert_eq!(secs(r.next(i * MIB)), Some((1, 2)));
+        }
     }
 }
