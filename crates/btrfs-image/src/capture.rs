@@ -26,7 +26,7 @@ const EXTENT_DATA_KEY: u8 = 108;
 const FILE_EXTENT_INLINE: u8 = 0;
 const ORPHAN_OBJECTID: u64 = u64::MAX - 4;
 const ORPHAN_ITEM_KEY: u8 = 48;
-/// Beyond this, data of deleted open files is not captured (it may change during the upload).
+/// Default per-filesystem budget for deleted files still open.
 pub const DEFAULT_ORPHAN_LIMIT_MIB: u32 = 1024;
 
 /// A "live" subvolume and the transaction of its snapshot.
@@ -103,8 +103,12 @@ pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable
                     continue;
                 }
                 if disk_num_bytes > (u64::from(orphan_limit_mib) << 20) - orphan_bytes {
-                    eprintln!("subvolume {}: deleted open file {ino} exceeds orphan_capture_limit_mib={orphan_limit_mib}, its data may change during the backup", p.subvol);
-                    break;
+                    // The set can grow between precheck and snapshot. Never
+                    // stream unprotected data if the budget has since run out.
+                    return Err(Error::Format(format!(
+                        "orphan_capture_limit_mib={orphan_limit_mib} exceeded during capture: subvolume {} deleted open file {ino}, {} bytes required so far",
+                        p.subvol, orphan_bytes + disk_num_bytes
+                    )));
                 }
                 let mut buf = vec![0u8; disk_num_bytes as usize];
                 fs.read_at(&mut buf, fs.physical(disk_bytenr)?[0])?;

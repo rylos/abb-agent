@@ -381,7 +381,12 @@ fn last_backup_line(st: &ui::Style, last: &state::LastRun) -> String {
         ui::fmt_duration(last.end.saturating_sub(last.start)),
         st.outcome_color(&last.status, &last.status)
     );
-    st.event(st.outcome(&last.status), "Last backup", &detail)
+    let mut line = st.event(st.outcome(&last.status), "Last backup", &detail);
+    if last.status == "error" && !last.precheck_error.is_empty() {
+        line.push('\n');
+        line.push_str(&st.row("Reason", &last.precheck_error));
+    }
+    line
 }
 
 /// `status -w`: redraws the progress line in place until the backup ends, then shows how.
@@ -954,6 +959,20 @@ mod tests {
         assert!(Args::parse(&v(&["sda", "sdb"]), &[], &[], 1).is_err());
         let b = Args::parse(&v(&["sda", "--limit", "4", "sdb"]), &[], &["--limit", "--image"], usize::MAX).unwrap();
         assert_eq!((&b.words, b.opt("--limit")), (&v(&["sda", "sdb"]), Some("4")));
+    }
+
+    #[test]
+    fn last_backup_retains_the_precheck_failure() {
+        let st = ui::Style::for_fd(1);
+        let mut last = state::LastRun { status: "error".into(), server_status: "failure".into(),
+            precheck_error: "Btrfs precheck failed on /".into(), ..Default::default() };
+        let encoded = serde_json::to_string(&last).unwrap();
+        let line = last_backup_line(&st, &serde_json::from_str(&encoded).unwrap());
+        assert!(line.contains("failure") && line.contains("Btrfs precheck failed on /"));
+        last.precheck_error.clear();
+        let old = serde_json::to_string(&last).unwrap();
+        assert!(!old.contains("precheck_error"));
+        assert!(serde_json::from_str::<state::LastRun>(&old).unwrap().precheck_error.is_empty());
     }
 
     #[test]

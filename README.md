@@ -274,9 +274,15 @@ metadata without creating snapshots. Open files and shared blocks can change bef
 In `/etc/abb-agent.toml`, under the existing `[btrfs]` heading, set
 `orphan_capture_limit_mib = 1024` (the default) and restart the service after editing.
 This is a per-filesystem RAM budget, allocated as needed in addition to other backup
-memory. Zero disables this extra capture. If over budget, close applications holding
-large deleted files or increase the limit if RAM permits. The warning does not stop a
-backup, but changes to uncaptured data can cause checksum verification to fail.
+memory. Zero allows no orphan data. Close applications holding large deleted files
+or increase the limit if RAM permits.
+
+Every scheduled, server-triggered or manual backup checks its selected btrfs filesystems
+after registering the job with the NAS and before pre-scripts, snapshots or upload.
+If the estimate exceeds the limit or cannot be read, the agent reports a failed job
+to the NAS. The journal and the last backup in `abb-agent status` show the reason.
+An estimate exactly at the limit passes. If usage grows past the limit during
+capture, the agent stops before uploading any data.
 
 ### Troubleshooting
 

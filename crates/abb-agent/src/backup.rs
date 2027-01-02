@@ -897,6 +897,7 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
     last.status = "running".into();
     last.result_id = result_id;
     last.server_status = String::new();
+    last.precheck_error.clear();
     let _ = last.save();
     crate::state::Progress::phase("preparing", 0, 0);
     let run_name = format!("abb-{start_time}");
@@ -933,7 +934,15 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
         )?;
         Ok(())
     };
-    let outcome = run_inner(&job, &mut c, &task, start_time, &disks, &volume_parts, &tables, prev.as_deref(), &raws, version_id, missed, &check_complete);
+    // Register the attempt first, including server-triggered jobs. A failed
+    // precheck must take the same check_complete(error) path as an upload failure.
+    let outcome = match crate::orphans::precheck(&volume_parts) {
+        Ok(()) => run_inner(&job, &mut c, &task, start_time, &disks, &volume_parts, &tables, prev.as_deref(), &raws, version_id, missed, &check_complete),
+        Err(reason) => {
+            last.precheck_error = reason.clone();
+            Err(Error::Protocol(reason))
+        }
+    };
     let status = match &outcome {
         Ok(true) => "complete",
         Ok(false) => "partial",
@@ -1223,6 +1232,30 @@ mod tests {
             read_only: true,
             busy: false,
         }
+    }
+
+    #[test]
+    fn precheck_enforces_the_budget_per_btrfs_volume() {
+        use crate::orphans::precheck_with;
+        use btrfs_image::capture::OrphanUsage;
+        let parts = [
+            part("esp", 1, 0, Fs::Vfat, ""),
+            part("first", 2, 0, Fs::Btrfs, ""),
+            part("second", 3, 0, Fs::Btrfs, ""),
+        ];
+        let usage = |bytes| OrphanUsage { bytes, files: 1, largest: Some((257, 42, bytes)) };
+        let mut scanned = Vec::new();
+        precheck_with(&parts, 1, |p| {
+            scanned.push(p.name.clone());
+            Ok(usage(1 << 20))
+        }).unwrap();
+        assert_eq!(scanned, ["first", "second"]);
+        let error = precheck_with(&parts, 1, |p| {
+            Ok(usage(if p.name == "second" { (1 << 20) + 4096 } else { 0 }))
+        }).unwrap_err();
+        assert!(error.contains("/dev/second") && error.contains("orphan_capture_limit_mib=1 exceeded") && error.contains("inode 42"));
+        let error = precheck_with(&parts, 1, |_| Err(btrfs_image::Error::Format("unavailable".into()))).unwrap_err();
+        assert!(error.contains("/dev/first") && error.contains("unavailable"));
     }
 
     fn disk(name: &str, parts: Vec<Partition>) -> Disk {
