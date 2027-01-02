@@ -263,6 +263,36 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
    sudo systemctl enable abb-agent-fixup   # only needed if you exclude subvolumes
    ```
 
+### Deleted files still open on btrfs
+
+The `Orphans` row in `abb-agent status` shows the number of deleted files still
+open and the estimated share of the capture budget they use on each selected
+btrfs filesystem. The daemon also checks at startup and logs the largest contributor
+by subvolume and inode (compare the NODE column of `sudo lsof +L1`).
+
+Defaults in `/etc/abb-agent.toml` (restart the service after editing):
+
+```toml
+[btrfs]
+orphan_capture_limit_mib = 1024
+orphan_precheck = "strict"
+```
+
+The budget is per filesystem, allocated as needed in addition to other backup memory.
+A zero budget allows no extra orphan data. Close applications holding large deleted
+files or raise the limit if RAM permits.
+
+Every backup checks committed metadata before the console pre-script and snapshots.
+Transient reads are retried after 1, 2 and 4 seconds. The estimate can be high if the
+capture already covers some blocks as recent writes, or low if more files are deleted.
+
+- `strict` fails the registered job if the estimate exceeds the budget or is unavailable.
+- `warn` logs a warning and proceeds to capture.
+
+Both modes accept an exact fit and stop before upload if actual capture would exceed
+the budget. The journal and the last backup in `abb-agent status` show the failure
+reason. The offline `bench` command applies the same checks.
+
 ### Troubleshooting
 
 | message | what to do |

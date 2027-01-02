@@ -62,7 +62,7 @@ fn main() {
         }
     }
     let tc = Instant::now();
-    let cap = capture::capture(&fs, &pinned, &ours, &[]).unwrap_or_else(|e| fail(e));
+    let cap = capture::capture(&fs, &pinned, &ours, &[], capture::DEFAULT_ORPHAN_LIMIT_MIB).unwrap_or_else(|e| fail(e));
     println!(
         "capture: {} nodes ({:.1} MiB), {} data extents ({:.1} MiB) in {:.2}s",
         cap.nodes.len(),

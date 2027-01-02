@@ -69,6 +69,9 @@ pub struct LastRun {
     pub result_id: u64,
     #[serde(default)]
     pub server_status: String,
+    /// Keep the cause even if the files have since been closed.
+    #[serde(default, alias = "precheck_error", skip_serializing_if = "String::is_empty")]
+    pub preparation_error: String,
 }
 
 impl LastRun {

@@ -106,7 +106,7 @@ impl Selection {
         }
     }
 
-    fn selects(&self, p: &Partition) -> bool {
+    pub(crate) fn selects(&self, p: &Partition) -> bool {
         match self {
             Selection::WholeDevice => true,
             Selection::System => is_system(p),
@@ -776,11 +776,18 @@ fn remove_stale_snapshots(volume_parts: &[Partition]) {
 
 /// At service startup: thaws filesystems an interrupted backup left frozen and deletes leftover
 /// snapshots (interrupted backups, freshly restored system), if no backup is running.
-pub fn startup_cleanup() {
+pub fn startup_cleanup(check_orphans: bool) {
     let Ok(Some(_lock)) = flock(LOCK, true, false) else { return };
     crate::volume::thaw_leftovers();
     match scan_disks(&Selection::WholeDevice) {
-        Ok(((_, parts), _)) => remove_stale_snapshots(&parts),
+        Ok(((_, parts), _)) => {
+            remove_stale_snapshots(&parts);
+            if check_orphans {
+                crate::orphans::check(&parts, &Selection::WholeDevice, |warn, line, detail| {
+                    eprintln!("{}btrfs: {line}{detail}", if warn { "warning: " } else { "" });
+                });
+            }
+        }
         Err(e) => eprintln!("cleaning up leftover snapshots: {e}"),
     }
 }
@@ -890,6 +897,7 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
     last.status = "running".into();
     last.result_id = result_id;
     last.server_status = String::new();
+    last.preparation_error.clear();
     let _ = last.save();
     crate::state::Progress::phase("preparing", 0, 0);
     let run_name = format!("abb-{start_time}");
@@ -926,7 +934,7 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
         )?;
         Ok(())
     };
-    let outcome = run_inner(&job, &mut c, &task, start_time, &disks, &volume_parts, &tables, prev.as_deref(), &raws, version_id, missed, &check_complete);
+    let outcome = run_inner(&job, &mut c, &task, &mut last, &disks, &volume_parts, &tables, prev.as_deref(), &raws, version_id, missed, &check_complete);
     let status = match &outcome {
         Ok(true) => "complete",
         Ok(false) => "partial",
@@ -1000,7 +1008,7 @@ fn run_inner(
     job: &Job,
     c: &mut Connection,
     task: &TaskInfo,
-    start_time: u64,
+    last: &mut LastRun,
     disks: &[(Disk, Vec<Interval>)],
     volume_parts: &[Partition],
     tables: &[Table],
@@ -1010,6 +1018,10 @@ fn run_inner(
     missed: bool,
     check_complete: &dyn Fn(&str) -> Result<()>,
 ) -> Result<bool> {
+    // The attempt is registered, so a failed precheck reaches check_complete(error).
+    crate::orphans::precheck(volume_parts)
+        .inspect_err(|reason| last.preparation_error.clone_from(reason))
+        .map_err(Error::Protocol)?;
     let sess = job.sess;
     job.log(c, LOG_DEVICE_INFO, None);
     scripts::run(job, c, &task.scripts, Hook::Pre, version_id)?;
@@ -1031,7 +1043,7 @@ fn run_inner(
     }
     // The post script runs right after the snapshots, whether they succeeded or not.
     let post = scripts::run(job, c, &task.scripts, Hook::Post, version_id);
-    let mut volumes = volumes?;
+    let mut volumes = volumes.inspect_err(|e| last.preparation_error = e.to_string())?;
     if let Err(e) = post {
         volumes.into_iter().for_each(Vol::cleanup);
         return Err(e);
@@ -1104,7 +1116,7 @@ fn run_inner(
             }
         }
         job.log(c, LOG_UPLOAD_SPEC_START, None);
-        let spec = spec(sess, disks, &used, &transfer, prev.is_some(), start_time, &job.run_name, &unmountable);
+        let spec = spec(sess, disks, &used, &transfer, prev.is_some(), last.start, &job.run_name, &unmountable);
         let mut spec_bytes = serde_json::to_string_pretty(&spec).unwrap().into_bytes();
         spec_bytes.push(b'\n');
         sess.call(
@@ -1180,6 +1192,7 @@ pub fn bench(names: Vec<String>, limit: Option<u64>, image: Option<&str>) -> Res
             eprintln!("{}: excluded ({})", alias(p), p.fs.name());
         }
     }
+    crate::orphans::precheck(&volume_parts).map_err(Error::Protocol)?;
     raw::report(&disks);
     let t = Instant::now();
     let volumes = prepare_volumes(&volume_parts, &format!("abb-bench-{}", now()), |_, _| {})?;
@@ -1216,6 +1229,33 @@ mod tests {
             read_only: true,
             busy: false,
         }
+    }
+
+    #[test]
+    fn precheck_enforces_the_budget_per_btrfs_volume() {
+        use crate::config::OrphanPrecheck::{Strict, Warn};
+        use crate::orphans::precheck_with;
+        use btrfs_image::capture::OrphanUsage;
+        let parts = [
+            part("esp", 1, 0, Fs::Vfat, ""),
+            part("first", 2, 0, Fs::Btrfs, ""),
+            part("second", 3, 0, Fs::Btrfs, ""),
+        ];
+        let usage = |bytes| OrphanUsage { bytes, files: 1, largest: Some((257, 42, bytes)) };
+        let mut scanned = Vec::new();
+        precheck_with(&parts, 1, Strict, |p| {
+            scanned.push(p.name.clone());
+            Ok(usage(1 << 20))
+        }).unwrap();
+        assert_eq!(scanned, ["first", "second"]);
+        let error = precheck_with(&parts, 1, Strict, |p| {
+            Ok(usage(if p.name == "second" { (1 << 20) + 4096 } else { 0 }))
+        }).unwrap_err();
+        assert!(error.contains("/dev/second") && error.contains("orphan_capture_limit_mib exceeded") && error.contains("inode 42"));
+        let error = precheck_with(&parts, 1, Strict, |_| Err(btrfs_image::Error::Format("unavailable".into()))).unwrap_err();
+        assert!(error.contains("/dev/first") && error.contains("unavailable"));
+        precheck_with(&parts, 1, Warn, |_| Ok(usage(2 << 20))).unwrap();
+        precheck_with(&parts, 1, Warn, |_| Err(btrfs_image::Error::Format("unavailable".into()))).unwrap();
     }
 
     fn disk(name: &str, parts: Vec<Partition>) -> Disk {

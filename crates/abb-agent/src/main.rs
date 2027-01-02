@@ -10,6 +10,7 @@ mod fixup;
 mod hooks;
 mod host;
 mod nodes;
+mod orphans;
 mod raw;
 mod scheduler;
 mod scripts;
@@ -130,7 +131,7 @@ fn main() {
             println!("pinned the certificate {} of {}", fingerprint_hex(&c.fingerprint), sess.state.server);
         }
         "status" => status(args.flag("-w") || args.flag("--watch")),
-        "cleanup" => backup::startup_cleanup(),
+        "cleanup" => backup::startup_cleanup(false),
         "backup" => {
             control::handle_stop_signals();
             let sess = load();
@@ -380,7 +381,12 @@ fn last_backup_line(st: &ui::Style, last: &state::LastRun) -> String {
         ui::fmt_duration(last.end.saturating_sub(last.start)),
         st.outcome_color(&last.status, &last.status)
     );
-    st.event(st.outcome(&last.status), "Last backup", &detail)
+    let mut line = st.event(st.outcome(&last.status), "Last backup", &detail);
+    if last.status == "error" && !last.preparation_error.is_empty() {
+        line.push('\n');
+        line.push_str(&st.row("Reason", &last.preparation_error));
+    }
+    line
 }
 
 /// `status -w`: redraws the progress line in place until the backup ends, then shows how.
@@ -473,16 +479,27 @@ fn status(watch: bool) {
     } else {
         cfg_disks.iter().map(|e| disk::resolve(e).unwrap_or_else(|_| e.clone())).collect()
     };
+    let mut parts = Vec::new();
     let disks: Vec<String> = names
         .iter()
         .map(|n| match disk::scan(n) {
-            Ok(d) => disk::label(&d),
+            Ok(d) => {
+                let label = disk::label(&d);
+                parts.extend(d.partitions);
+                label
+            }
             Err(_) if !disk::has_partitions(n) => format!("{n} (not included: no partitions)"),
             Err(e) => format!("{n} ({e})"),
         })
         .collect();
+    let info = tasks.first().and_then(task::TaskInfo::parse);
+    let selection = info.as_ref().map_or(&backup::Selection::WholeDevice, |i| &i.selection);
+    orphans::check(&parts, selection, |warn, line, _| {
+        let value = if warn { format!("{} {line}", st.mark(ui::Mark::Warn)) } else { line.to_string() };
+        println!("{}", st.row("Orphans", &value));
+    });
     println!("{}", st.row("Disks", &disks.join(", ")));
-    if let Some(info) = tasks.first().and_then(task::TaskInfo::parse) {
+    if let Some(info) = info {
         println!("{}", st.row("Volumes", &info.selection.volumes()));
     }
 
@@ -583,7 +600,7 @@ fn daemon() {
     let _instance = instance_lock("another abb-agent daemon (or `abb-agent connect`) is running");
     let sess = load();
     control::handle_stop_signals();
-    backup::startup_cleanup();
+    backup::startup_cleanup(true);
     // On SIGTERM: wait for the running backup to cancel and clean up, then exit.
     spawn_vital("stop", || {
         loop {
@@ -943,6 +960,25 @@ mod tests {
         assert!(Args::parse(&v(&["sda", "sdb"]), &[], &[], 1).is_err());
         let b = Args::parse(&v(&["sda", "--limit", "4", "sdb"]), &[], &["--limit", "--image"], usize::MAX).unwrap();
         assert_eq!((&b.words, b.opt("--limit")), (&v(&["sda", "sdb"]), Some("4")));
+    }
+
+    #[test]
+    fn last_backup_retains_the_preparation_failure() {
+        let st = ui::Style::for_fd(1);
+        let mut last = state::LastRun { status: "error".into(), server_status: "failure".into(),
+            preparation_error: "Btrfs precheck failed on /".into(), ..Default::default() };
+        let encoded = serde_json::to_string(&last).unwrap();
+        let line = last_backup_line(&st, &serde_json::from_str(&encoded).unwrap());
+        assert!(line.contains("failure") && line.contains("Btrfs precheck failed on /"));
+        let legacy = encoded.replace("preparation_error", "precheck_error");
+        assert_eq!(serde_json::from_str::<state::LastRun>(&legacy).unwrap().preparation_error, last.preparation_error);
+        last.preparation_error = "orphan_capture_limit_mib exceeded during capture".into();
+        let encoded = serde_json::to_string(&last).unwrap();
+        assert!(last_backup_line(&st, &serde_json::from_str(&encoded).unwrap()).contains("exceeded during capture"));
+        last.preparation_error.clear();
+        let old = serde_json::to_string(&last).unwrap();
+        assert!(!old.contains("preparation_error"));
+        assert!(serde_json::from_str::<state::LastRun>(&old).unwrap().preparation_error.is_empty());
     }
 
     #[test]

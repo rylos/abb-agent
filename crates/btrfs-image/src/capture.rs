@@ -26,8 +26,8 @@ const EXTENT_DATA_KEY: u8 = 108;
 const FILE_EXTENT_INLINE: u8 = 0;
 const ORPHAN_OBJECTID: u64 = u64::MAX - 4;
 const ORPHAN_ITEM_KEY: u8 = 48;
-/// Beyond this, data of deleted open files is not captured (it may change during the upload).
-const ORPHAN_DATA_LIMIT: u64 = 1 << 30;
+/// Default per-filesystem budget for deleted files still open.
+pub const DEFAULT_ORPHAN_LIMIT_MIB: u32 = 1024;
 
 /// A "live" subvolume and the transaction of its snapshot.
 #[derive(Clone, Copy, Debug)]
@@ -60,7 +60,7 @@ fn is_subvolume(id: u64) -> bool {
 /// the snapshots themselves (immutable by construction). `unpinnable`: subvolumes that cannot
 /// be snapshotted (active swapfile): their nodes are captured, not their data. Any other
 /// subvolume is an error: it was created after the listing and has no snapshot protecting it.
-pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable: &[u64]) -> Result<Capture, Error> {
+pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable: &[u64], orphan_limit_mib: u32) -> Result<Capture, Error> {
     let mut cap = Building::default();
 
     // Roots of all trees from the root tree (which is captured in full).
@@ -96,23 +96,19 @@ pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable
     let mut orphan_bytes = 0u64;
     for p in pinned {
         let (bytenr, generation) = fs.tree_root(p.subvol)?;
-        let mut inodes = Vec::new();
-        walk_range(fs, bytenr, generation, Key { objectid: ORPHAN_OBJECTID, kind: ORPHAN_ITEM_KEY, offset: 0 }, Key { objectid: ORPHAN_OBJECTID, kind: ORPHAN_ITEM_KEY, offset: u64::MAX }, &mut |key, _| inodes.push(key.offset))?;
-        for ino in inodes {
-            let mut extents = Vec::new();
-            walk_range(fs, bytenr, generation, Key { objectid: ino, kind: EXTENT_DATA_KEY, offset: 0 }, Key { objectid: ino, kind: EXTENT_DATA_KEY, offset: u64::MAX }, &mut |_, item| {
-                if item.len() >= 37 && item[20] != FILE_EXTENT_INLINE && u64_at(item, 21) != 0 {
-                    extents.push((u64_at(item, 21), u64_at(item, 29)));
-                }
-            })?;
+        visit_orphans(fs, bytenr, generation, |ino, extents| {
             for (disk_bytenr, disk_num_bytes) in extents {
                 check_extent_len(disk_bytenr, disk_num_bytes)?;
                 if cap.data.contains_key(&disk_bytenr) {
                     continue;
                 }
-                if orphan_bytes + disk_num_bytes > ORPHAN_DATA_LIMIT {
-                    eprintln!("subvolume {}: deleted open file {ino} too big to capture, its data may change during the backup", p.subvol);
-                    break;
+                if disk_num_bytes > (u64::from(orphan_limit_mib) << 20) - orphan_bytes {
+                    // The set can grow between precheck and snapshot. Never
+                    // stream unprotected data if the budget has since run out.
+                    return Err(Error::Format(format!(
+                        "orphan_capture_limit_mib exceeded during capture (limit {orphan_limit_mib} MiB): subvolume {} deleted open file {ino}, {} bytes required so far",
+                        p.subvol, orphan_bytes + disk_num_bytes
+                    )));
                 }
                 let mut buf = vec![0u8; disk_num_bytes as usize];
                 fs.read_at(&mut buf, fs.physical(disk_bytenr)?[0])?;
@@ -120,7 +116,8 @@ pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable
                 cap.data_bytes += disk_num_bytes;
                 cap.data.insert(disk_bytenr, buf);
             }
-        }
+            Ok(())
+        })?;
     }
     if orphan_bytes > 0 {
         eprintln!("captured {:.1} MiB of deleted files still open", orphan_bytes as f64 / (1u64 << 20) as f64);
@@ -308,4 +305,78 @@ pub fn has_orphans(fs: &Filesystem, subvol: u64) -> Result<bool, Error> {
     let key = |offset| Key { objectid: ORPHAN_OBJECTID, kind: ORPHAN_ITEM_KEY, offset };
     walk_range(fs, bytenr, generation, key(0), key(u64::MAX), &mut |_, _| any = true)?;
     Ok(any)
+}
+
+/// Use the same non-inline, allocated data extents for the estimate and the capture.
+fn visit_orphans(
+    fs: &Filesystem, bytenr: u64, generation: u64,
+    mut visit: impl FnMut(u64, Vec<(u64, u64)>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut inodes = Vec::new();
+    walk_range(fs, bytenr, generation, Key { objectid: ORPHAN_OBJECTID, kind: ORPHAN_ITEM_KEY, offset: 0 }, Key { objectid: ORPHAN_OBJECTID, kind: ORPHAN_ITEM_KEY, offset: u64::MAX }, &mut |key, _| inodes.push(key.offset))?;
+    for ino in inodes {
+        let mut extents = Vec::new();
+        walk_range(fs, bytenr, generation, Key { objectid: ino, kind: EXTENT_DATA_KEY, offset: 0 }, Key { objectid: ino, kind: EXTENT_DATA_KEY, offset: u64::MAX }, &mut |_, item| {
+            if item.len() >= 37 && item[20] != FILE_EXTENT_INLINE && u64_at(item, 21) != 0 {
+                extents.push((u64_at(item, 21), u64_at(item, 29)));
+            }
+        })?;
+        visit(ino, extents)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct OrphanUsage {
+    pub bytes: u64,
+    pub files: usize,
+    /// Subvolume, inode and bytes of the largest contributor.
+    pub largest: Option<(u64, u64, u64)>,
+}
+
+impl OrphanUsage {
+    fn add(&mut self, seen: &mut HashSet<u64>, subvol: u64, ino: u64, extents: Vec<(u64, u64)>) -> Result<(), Error> {
+        let mut bytes = 0;
+        for (addr, len) in extents {
+            check_extent_len(addr, len)?;
+            if seen.insert(addr) {
+                bytes += len;
+            }
+        }
+        self.files += 1;
+        if bytes > 0 {
+            self.bytes += bytes;
+            if self.largest.is_none_or(|(_, _, n)| n < bytes) {
+                self.largest = Some((subvol, ino, bytes));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read only committed metadata. The next snapshot may see different files or
+/// already have captured some of these extents as recent writes.
+pub fn orphan_usage(fs: &Filesystem) -> Result<OrphanUsage, Error> {
+    let mut usage = OrphanUsage::default();
+    let mut seen = HashSet::new();
+    for (id, item) in fs.root_items()? {
+        // ROOT_ITEM.refs at offset 216 is zero for roots pending deletion.
+        if !is_subvolume(id) || u32_at(&item, 216) == 0 {
+            continue;
+        }
+        let (addr, generation) = root_location(&item)?;
+        visit_orphans(fs, addr, generation, |ino, extents| usage.add(&mut seen, id, ino, extents))?;
+    }
+    Ok(usage)
+}
+
+#[test]
+fn orphan_usage_counts_shared_extents_once() {
+    let mut usage = OrphanUsage::default();
+    let mut seen = HashSet::new();
+    usage.add(&mut seen, 256, 42, vec![(4096, 4096), (4096, 4096)]).unwrap();
+    usage.add(&mut seen, 257, 42, vec![(4096, 4096), (8192, 8192)]).unwrap();
+    usage.add(&mut seen, 257, 43, vec![(4096, 4096)]).unwrap();
+    assert_eq!((usage.files, usage.bytes), (3, 12288));
+    assert_eq!(usage.largest, Some((257, 42, 8192)));
 }

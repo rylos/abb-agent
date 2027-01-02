@@ -89,11 +89,12 @@ pub fn prepare(
     run_name: &str,
     exclude: &[String],
     exclude_dirs: &[PathBuf],
+    orphan_limit_mib: u32,
     before_snapshot: &mut dyn FnMut(&[PathBuf]),
 ) -> Result<Prepared, Error> {
     let mut attempt = 0;
     loop {
-        let r = prepare_once(dev, uuid, run_name, exclude, exclude_dirs, before_snapshot);
+        let r = prepare_once(dev, uuid, run_name, exclude, exclude_dirs, orphan_limit_mib, before_snapshot);
         if r.is_err() {
             // `prepare_once` returns early on errors: its snapshots and mount are still there.
             if let Err(e) = remove_run(dev, uuid, run_name) {
@@ -146,6 +147,7 @@ fn prepare_once(
     run_name: &str,
     exclude: &[String],
     exclude_dirs: &[PathBuf],
+    orphan_limit_mib: u32,
     before_snapshot: &mut dyn FnMut(&[PathBuf]),
 ) -> Result<Prepared, Error> {
     let t = Instant::now();
@@ -266,7 +268,7 @@ fn prepare_once(
         }
     }
     let tc = Instant::now();
-    let mut cap = capture::capture(&fs, &pinned, &ours, &unpinned_ids)?;
+    let mut cap = capture::capture(&fs, &pinned, &ours, &unpinned_ids, orphan_limit_mib)?;
     let capture_time = tc.elapsed();
     let tm = Instant::now();
     // From here on the global trees (extent, csum, …) are read from the capture only.
