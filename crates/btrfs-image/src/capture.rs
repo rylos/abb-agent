@@ -106,7 +106,7 @@ pub fn capture(fs: &Filesystem, pinned: &[Pinned], snapshots: &[u64], unpinnable
                     // The set can grow between precheck and snapshot. Never
                     // stream unprotected data if the budget has since run out.
                     return Err(Error::Format(format!(
-                        "orphan_capture_limit_mib={orphan_limit_mib} exceeded during capture: subvolume {} deleted open file {ino}, {} bytes required so far",
+                        "orphan_capture_limit_mib exceeded during capture (limit {orphan_limit_mib} MiB): subvolume {} deleted open file {ino}, {} bytes required so far",
                         p.subvol, orphan_bytes + disk_num_bytes
                     )));
                 }
@@ -343,9 +343,9 @@ impl OrphanUsage {
                 bytes += len;
             }
         }
+        self.files += 1;
         if bytes > 0 {
             self.bytes += bytes;
-            self.files += 1;
             if self.largest.is_none_or(|(_, _, n)| n < bytes) {
                 self.largest = Some((subvol, ino, bytes));
             }
@@ -376,6 +376,7 @@ fn orphan_usage_counts_shared_extents_once() {
     let mut seen = HashSet::new();
     usage.add(&mut seen, 256, 42, vec![(4096, 4096), (4096, 4096)]).unwrap();
     usage.add(&mut seen, 257, 42, vec![(4096, 4096), (8192, 8192)]).unwrap();
-    assert_eq!((usage.files, usage.bytes), (2, 12288));
+    usage.add(&mut seen, 257, 43, vec![(4096, 4096)]).unwrap();
+    assert_eq!((usage.files, usage.bytes), (3, 12288));
     assert_eq!(usage.largest, Some((257, 42, 8192)));
 }

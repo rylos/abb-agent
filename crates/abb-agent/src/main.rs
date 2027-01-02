@@ -492,15 +492,16 @@ fn status(watch: bool) {
             Err(e) => format!("{n} ({e})"),
         })
         .collect();
-    println!("{}", st.row("Disks", &disks.join(", ")));
     let info = tasks.first().and_then(task::TaskInfo::parse);
-    if let Some(info) = &info {
+    let selection = info.as_ref().map_or(&backup::Selection::WholeDevice, |i| &i.selection);
+    orphans::check(&parts, selection, |warn, line, _| {
+        let value = if warn { format!("{} {line}", st.mark(ui::Mark::Warn)) } else { line.to_string() };
+        println!("{}", st.row("Orphans", &value));
+    });
+    println!("{}", st.row("Disks", &disks.join(", ")));
+    if let Some(info) = info {
         println!("{}", st.row("Volumes", &info.selection.volumes()));
     }
-    let selection = info.map_or(backup::Selection::WholeDevice, |i| i.selection);
-    orphans::check(&parts, &selection, |warn, line| {
-        println!("{}", if warn { st.event(ui::Mark::Warn, "Btrfs", line) } else { st.row("Btrfs", line) });
-    });
 
     let running = sess.running_tasks(&mut c).unwrap_or_else(|e| die(e));
     let last = state::LastRun::load();

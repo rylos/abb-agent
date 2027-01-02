@@ -267,8 +267,10 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
 
 At daemon startup the journal shows the estimated space needed for deleted files still
 open on each configured btrfs filesystem. `abb-agent status` checks again for the selected
-volumes. Both warn above the budget and identify the largest contributor by subvolume
-and inode (compare the NODE column of `sudo lsof +L1`). The estimate uses committed
+volumes. The `Orphans` row below `Local` shows the file count, estimated MiB and limit,
+with `orphan_capture_limit_mib exceeded` when over budget. The journal identifies the
+largest contributor by subvolume and inode (compare the NODE column of `sudo lsof +L1`).
+The estimate uses committed
 metadata without creating snapshots. Open files and shared blocks can change before capture.
 
 In `/etc/abb-agent.toml`, under the existing `[btrfs]` heading, set

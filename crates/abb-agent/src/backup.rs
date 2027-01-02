@@ -783,8 +783,8 @@ pub fn startup_cleanup(check_orphans: bool) {
         Ok(((_, parts), _)) => {
             remove_stale_snapshots(&parts);
             if check_orphans {
-                crate::orphans::check(&parts, &Selection::WholeDevice, |warn, line| {
-                    eprintln!("{}btrfs: {line}", if warn { "warning: " } else { "" });
+                crate::orphans::check(&parts, &Selection::WholeDevice, |warn, line, detail| {
+                    eprintln!("{}btrfs: {line}{detail}", if warn { "warning: " } else { "" });
                 });
             }
         }
@@ -1253,7 +1253,7 @@ mod tests {
         let error = precheck_with(&parts, 1, |p| {
             Ok(usage(if p.name == "second" { (1 << 20) + 4096 } else { 0 }))
         }).unwrap_err();
-        assert!(error.contains("/dev/second") && error.contains("orphan_capture_limit_mib=1 exceeded") && error.contains("inode 42"));
+        assert!(error.contains("/dev/second") && error.contains("orphan_capture_limit_mib exceeded") && error.contains("inode 42"));
         let error = precheck_with(&parts, 1, |_| Err(btrfs_image::Error::Format("unavailable".into()))).unwrap_err();
         assert!(error.contains("/dev/first") && error.contains("unavailable"));
     }
