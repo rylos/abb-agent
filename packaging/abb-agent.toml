@@ -43,6 +43,10 @@
 # only_if = "ip neigh show 192.168.1.254 | grep -qi 'aa:bb:cc:dd:ee:ff'"
 
 [btrfs]
+# Memory budget per btrfs filesystem for deleted files still open, in MiB.
+# Allocated as needed. Zero skips their capture. Uncaptured data that changes
+# during upload can fail checksum verification. See abb-agent status for an estimate.
+# orphan_capture_limit_mib = 1024
 # Subvolumes to leave out of the image, as paths from the top-level subvolume (`*` and `?`
 # allowed). In the restored system they no longer exist: btrfs removes them on the first mount.
 # Their data is not sent unless other subvolumes (e.g. snapshots of them) still use it, so list

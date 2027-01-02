@@ -165,7 +165,7 @@ impl Vol {
                     }
                 };
                 let own: Vec<std::path::PathBuf> = crate::backup::cbt_subvolume().into_iter().collect();
-                let prep = prepare(&p.device(), &p.fs_uuid, run_name, exclude, &own, &mut record)
+                let prep = prepare(&p.device(), &p.fs_uuid, run_name, exclude, &own, crate::config::get().btrfs.orphan_capture_limit_mib, &mut record)
                     .map_err(|e| Error::Protocol(format!("preparing {name}: {e}")))?;
                 // From here on the snapshots go away with `prep`, whatever happens.
                 let prep = Snap(Some(prep));

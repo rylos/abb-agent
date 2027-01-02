@@ -57,14 +57,25 @@ impl Default for Schedule {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Btrfs {
+    pub orphan_capture_limit_mib: u32,
     /// Subvolumes to leave out of the image: paths from the top-level subvolume, `*` and `?`
     /// allowed (e.g. "@games", "btrbk_snapshots/@games.*"). Nested subvolumes go with them.
     pub exclude_subvolumes: Vec<String>,
     /// Which btrfs checksums the NAS reads when it mounts the volumes to check a version.
     pub nas_checksums: NasChecksums,
+}
+
+impl Default for Btrfs {
+    fn default() -> Self {
+        Self {
+            orphan_capture_limit_mib: btrfs_image::capture::DEFAULT_ORPHAN_LIMIT_MIB,
+            exclude_subvolumes: Vec::new(),
+            nas_checksums: NasChecksums::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +160,17 @@ pub fn get() -> &'static Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphan_limit() {
+        let shipped = include_str!("../../../packaging/abb-agent.toml");
+        assert_eq!(Config::default().btrfs.orphan_capture_limit_mib, 1024);
+        let edited = shipped.replace("# orphan_capture_limit_mib = 1024", "orphan_capture_limit_mib = 4096");
+        assert_eq!(toml::from_str::<Config>(&edited).unwrap().btrfs.orphan_capture_limit_mib, 4096);
+        for bad in ["-1", "4294967296", "1.5"] {
+            assert!(toml::from_str::<Config>(&format!("[btrfs]\norphan_capture_limit_mib = {bad}")).is_err());
+        }
+    }
 
     #[test]
     fn shipped_file_parses_and_keys_need_their_section() {

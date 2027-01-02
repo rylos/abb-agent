@@ -106,7 +106,7 @@ impl Selection {
         }
     }
 
-    fn selects(&self, p: &Partition) -> bool {
+    pub(crate) fn selects(&self, p: &Partition) -> bool {
         match self {
             Selection::WholeDevice => true,
             Selection::System => is_system(p),
@@ -776,11 +776,18 @@ fn remove_stale_snapshots(volume_parts: &[Partition]) {
 
 /// At service startup: thaws filesystems an interrupted backup left frozen and deletes leftover
 /// snapshots (interrupted backups, freshly restored system), if no backup is running.
-pub fn startup_cleanup() {
+pub fn startup_cleanup(check_orphans: bool) {
     let Ok(Some(_lock)) = flock(LOCK, true, false) else { return };
     crate::volume::thaw_leftovers();
     match scan_disks(&Selection::WholeDevice) {
-        Ok(((_, parts), _)) => remove_stale_snapshots(&parts),
+        Ok(((_, parts), _)) => {
+            remove_stale_snapshots(&parts);
+            if check_orphans {
+                crate::orphans::check(&parts, &Selection::WholeDevice, |warn, line| {
+                    eprintln!("{}btrfs: {line}", if warn { "warning: " } else { "" });
+                });
+            }
+        }
         Err(e) => eprintln!("cleaning up leftover snapshots: {e}"),
     }
 }

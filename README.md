@@ -263,6 +263,21 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
    sudo systemctl enable abb-agent-fixup   # only needed if you exclude subvolumes
    ```
 
+### Deleted files still open on btrfs
+
+At daemon startup the journal shows the estimated space needed for deleted files still
+open on each configured btrfs filesystem. `abb-agent status` checks again for the selected
+volumes. Both warn above the budget and identify the largest contributor by subvolume
+and inode (compare the NODE column of `sudo lsof +L1`). The estimate uses committed
+metadata without creating snapshots. Open files and shared blocks can change before capture.
+
+In `/etc/abb-agent.toml`, under the existing `[btrfs]` heading, set
+`orphan_capture_limit_mib = 1024` (the default) and restart the service after editing.
+This is a per-filesystem RAM budget, allocated as needed in addition to other backup
+memory. Zero disables this extra capture. If over budget, close applications holding
+large deleted files or increase the limit if RAM permits. The warning does not stop a
+backup, but changes to uncaptured data can cause checksum verification to fail.
+
 ### Troubleshooting
 
 | message | what to do |

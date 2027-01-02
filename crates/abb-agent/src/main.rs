@@ -10,6 +10,7 @@ mod fixup;
 mod hooks;
 mod host;
 mod nodes;
+mod orphans;
 mod raw;
 mod scheduler;
 mod scripts;
@@ -130,7 +131,7 @@ fn main() {
             println!("pinned the certificate {} of {}", fingerprint_hex(&c.fingerprint), sess.state.server);
         }
         "status" => status(args.flag("-w") || args.flag("--watch")),
-        "cleanup" => backup::startup_cleanup(),
+        "cleanup" => backup::startup_cleanup(false),
         "backup" => {
             control::handle_stop_signals();
             let sess = load();
@@ -473,18 +474,28 @@ fn status(watch: bool) {
     } else {
         cfg_disks.iter().map(|e| disk::resolve(e).unwrap_or_else(|_| e.clone())).collect()
     };
+    let mut parts = Vec::new();
     let disks: Vec<String> = names
         .iter()
         .map(|n| match disk::scan(n) {
-            Ok(d) => disk::label(&d),
+            Ok(d) => {
+                let label = disk::label(&d);
+                parts.extend(d.partitions);
+                label
+            }
             Err(_) if !disk::has_partitions(n) => format!("{n} (not included: no partitions)"),
             Err(e) => format!("{n} ({e})"),
         })
         .collect();
     println!("{}", st.row("Disks", &disks.join(", ")));
-    if let Some(info) = tasks.first().and_then(task::TaskInfo::parse) {
+    let info = tasks.first().and_then(task::TaskInfo::parse);
+    if let Some(info) = &info {
         println!("{}", st.row("Volumes", &info.selection.volumes()));
     }
+    let selection = info.map_or(backup::Selection::WholeDevice, |i| i.selection);
+    orphans::check(&parts, &selection, |warn, line| {
+        println!("{}", if warn { st.event(ui::Mark::Warn, "Btrfs", line) } else { st.row("Btrfs", line) });
+    });
 
     let running = sess.running_tasks(&mut c).unwrap_or_else(|e| die(e));
     let last = state::LastRun::load();
@@ -583,7 +594,7 @@ fn daemon() {
     let _instance = instance_lock("another abb-agent daemon (or `abb-agent connect`) is running");
     let sess = load();
     control::handle_stop_signals();
-    backup::startup_cleanup();
+    backup::startup_cleanup(true);
     // On SIGTERM: wait for the running backup to cancel and clean up, then exit.
     spawn_vital("stop", || {
         loop {
