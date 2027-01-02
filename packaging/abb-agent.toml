@@ -44,9 +44,11 @@
 
 [btrfs]
 # Memory budget per btrfs filesystem for deleted files still open, in MiB.
-# Allocated as needed. Each backup fails before snapshots if the estimate
-# exceeds this limit. Zero permits no orphan data. See abb-agent status.
+# Allocated as needed. Zero permits no orphan data. See abb-agent status.
 # orphan_capture_limit_mib = 1024
+# "strict" fails before snapshots if over budget or the estimate is unavailable.
+# "warn" logs and continues. Both enforce the limit during capture.
+# orphan_precheck = "strict"
 # Subvolumes to leave out of the image, as paths from the top-level subvolume (`*` and `?`
 # allowed). In the restored system they no longer exist: btrfs removes them on the first mount.
 # Their data is not sent unless other subvolumes (e.g. snapshots of them) still use it, so list

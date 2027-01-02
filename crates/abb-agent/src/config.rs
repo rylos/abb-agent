@@ -61,6 +61,7 @@ impl Default for Schedule {
 #[serde(default, deny_unknown_fields)]
 pub struct Btrfs {
     pub orphan_capture_limit_mib: u32,
+    pub orphan_precheck: OrphanPrecheck,
     /// Subvolumes to leave out of the image: paths from the top-level subvolume, `*` and `?`
     /// allowed (e.g. "@games", "btrbk_snapshots/@games.*"). Nested subvolumes go with them.
     pub exclude_subvolumes: Vec<String>,
@@ -72,10 +73,19 @@ impl Default for Btrfs {
     fn default() -> Self {
         Self {
             orphan_capture_limit_mib: btrfs_image::capture::DEFAULT_ORPHAN_LIMIT_MIB,
+            orphan_precheck: OrphanPrecheck::default(),
             exclude_subvolumes: Vec::new(),
             nas_checksums: NasChecksums::default(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OrphanPrecheck {
+    #[default]
+    Strict,
+    Warn,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +177,10 @@ mod tests {
         assert_eq!(Config::default().btrfs.orphan_capture_limit_mib, 1024);
         let edited = shipped.replace("# orphan_capture_limit_mib = 1024", "orphan_capture_limit_mib = 4096");
         assert_eq!(toml::from_str::<Config>(&edited).unwrap().btrfs.orphan_capture_limit_mib, 4096);
+        assert_eq!(Config::default().btrfs.orphan_precheck, OrphanPrecheck::Strict);
+        let edited = shipped.replace(r#"# orphan_precheck = "strict""#, r#"orphan_precheck = "warn""#);
+        assert_eq!(toml::from_str::<Config>(&edited).unwrap().btrfs.orphan_precheck, OrphanPrecheck::Warn);
+        assert!(toml::from_str::<Config>("[btrfs]\norphan_precheck = 'off'").is_err());
         for bad in ["-1", "4294967296", "1.5"] {
             assert!(toml::from_str::<Config>(&format!("[btrfs]\norphan_capture_limit_mib = {bad}")).is_err());
         }

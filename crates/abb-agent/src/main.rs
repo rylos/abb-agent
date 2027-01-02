@@ -382,9 +382,9 @@ fn last_backup_line(st: &ui::Style, last: &state::LastRun) -> String {
         st.outcome_color(&last.status, &last.status)
     );
     let mut line = st.event(st.outcome(&last.status), "Last backup", &detail);
-    if last.status == "error" && !last.precheck_error.is_empty() {
+    if last.status == "error" && !last.preparation_error.is_empty() {
         line.push('\n');
-        line.push_str(&st.row("Reason", &last.precheck_error));
+        line.push_str(&st.row("Reason", &last.preparation_error));
     }
     line
 }
@@ -963,17 +963,22 @@ mod tests {
     }
 
     #[test]
-    fn last_backup_retains_the_precheck_failure() {
+    fn last_backup_retains_the_preparation_failure() {
         let st = ui::Style::for_fd(1);
         let mut last = state::LastRun { status: "error".into(), server_status: "failure".into(),
-            precheck_error: "Btrfs precheck failed on /".into(), ..Default::default() };
+            preparation_error: "Btrfs precheck failed on /".into(), ..Default::default() };
         let encoded = serde_json::to_string(&last).unwrap();
         let line = last_backup_line(&st, &serde_json::from_str(&encoded).unwrap());
         assert!(line.contains("failure") && line.contains("Btrfs precheck failed on /"));
-        last.precheck_error.clear();
+        let legacy = encoded.replace("preparation_error", "precheck_error");
+        assert_eq!(serde_json::from_str::<state::LastRun>(&legacy).unwrap().preparation_error, last.preparation_error);
+        last.preparation_error = "orphan_capture_limit_mib exceeded during capture".into();
+        let encoded = serde_json::to_string(&last).unwrap();
+        assert!(last_backup_line(&st, &serde_json::from_str(&encoded).unwrap()).contains("exceeded during capture"));
+        last.preparation_error.clear();
         let old = serde_json::to_string(&last).unwrap();
-        assert!(!old.contains("precheck_error"));
-        assert!(serde_json::from_str::<state::LastRun>(&old).unwrap().precheck_error.is_empty());
+        assert!(!old.contains("preparation_error"));
+        assert!(serde_json::from_str::<state::LastRun>(&old).unwrap().preparation_error.is_empty());
     }
 
     #[test]

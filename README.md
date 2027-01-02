@@ -265,26 +265,33 @@ cargo build --release --target x86_64-unknown-linux-musl -p abb-restore
 
 ### Deleted files still open on btrfs
 
-At daemon startup the journal shows the estimated space needed for deleted files still
-open on each configured btrfs filesystem. `abb-agent status` checks again for the selected
-volumes. The `Orphans` row below `Local` shows the file count, estimated MiB and limit,
-with `orphan_capture_limit_mib exceeded` when over budget. The journal identifies the
-largest contributor by subvolume and inode (compare the NODE column of `sudo lsof +L1`).
-The estimate uses committed
-metadata without creating snapshots. Open files and shared blocks can change before capture.
+The `Orphans` row in `abb-agent status` shows the number of deleted files still
+open and the estimated share of the capture budget they use on each selected
+btrfs filesystem. The daemon also checks at startup and logs the largest contributor
+by subvolume and inode (compare the NODE column of `sudo lsof +L1`).
 
-In `/etc/abb-agent.toml`, under the existing `[btrfs]` heading, set
-`orphan_capture_limit_mib = 1024` (the default) and restart the service after editing.
-This is a per-filesystem RAM budget, allocated as needed in addition to other backup
-memory. Zero allows no orphan data. Close applications holding large deleted files
-or increase the limit if RAM permits.
+Defaults in `/etc/abb-agent.toml` (restart the service after editing):
 
-Every scheduled, server-triggered or manual backup checks its selected btrfs filesystems
-after registering the job with the NAS and before pre-scripts, snapshots or upload.
-If the estimate exceeds the limit or cannot be read, the agent reports a failed job
-to the NAS. The journal and the last backup in `abb-agent status` show the reason.
-An estimate exactly at the limit passes. If usage grows past the limit during
-capture, the agent stops before uploading any data.
+```toml
+[btrfs]
+orphan_capture_limit_mib = 1024
+orphan_precheck = "strict"
+```
+
+The budget is per filesystem, allocated as needed in addition to other backup memory.
+A zero budget allows no extra orphan data. Close applications holding large deleted
+files or raise the limit if RAM permits.
+
+Every backup checks committed metadata before the console pre-script and snapshots.
+Transient reads are retried after 1, 2 and 4 seconds. The estimate can be high if the
+capture already covers some blocks as recent writes, or low if more files are deleted.
+
+- `strict` fails the registered job if the estimate exceeds the budget or is unavailable.
+- `warn` logs a warning and proceeds to capture.
+
+Both modes accept an exact fit and stop before upload if actual capture would exceed
+the budget. The journal and the last backup in `abb-agent status` show the failure
+reason. The offline `bench` command applies the same checks.
 
 ### Troubleshooting
 

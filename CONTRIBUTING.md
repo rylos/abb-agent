@@ -25,6 +25,8 @@ argument:
 - `tests/bench.sh <dir> [corrupt|freeze|swap]` builds a GPT test disk (ESP, btrfs, ext4, ext3,
   swap) under write load and runs `abb-agent bench` on it. With `corrupt`, the run must fail on the
   corrupted block.
+- `tests/orphans.sh <dir>` holds a deleted file open on btrfs and checks strict and warning
+  modes, the exact capture limit, snapshot cleanup and recovery after closing the file.
 - `tests/ext.sh <dir>` checks the ext used-block map against `dumpe2fs` and `e2fsck` for ten
   filesystem variants.
 - `tests/exclude.sh <dir>` excludes a subvolume (with a nested one and a snapshot) under write
